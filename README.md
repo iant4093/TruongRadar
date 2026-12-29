@@ -79,6 +79,7 @@ On x64, run the installer for your Windows account. On either architecture, extr
 | --- | --- |
 | Game missing or no signal | Reopen the source list while the game plays audio. If needed, select its output. All apps on that device can trigger cues, including chat. |
 | Overlay missing | Focus the selected game. Try borderless or windowed mode, or choose **Separate window**. |
+| Chat or notifications light up the radar | Under **Listen to**, choose the running game instead of an **All apps** output. This excludes separate apps such as Discord. Voice chat mixed into the game itself can still appear. |
 | Choose display | The saved display is unavailable. Reconnect it or select a new destination on **Radar**. |
 | Quiet | Capture is connected. No recent sound crossed the detection threshold. |
 | View hidden | Switch back to the game or open a live display. Capture pauses automatically while all views are hidden. |

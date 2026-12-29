@@ -542,7 +542,9 @@ void Controller::paint(HDC dc) {
         if (!previewPanel.handle()||!IsWindowVisible(hwnd)) drawPreview(dc,preview,sample(),opts());
         if (page==0) {
             wstring hint=live?status():previewOut?L"Visual demo only. No audio capture.":
-                p().application?L"App capture includes child processes.":L"Includes every app on this output.";
+                p().application?L"App capture includes child processes.":L"";
+            if (!p().application && !previewOut && (!live || (frame.running && !suspended)))
+                hint=L"Chat and notifications can light the radar. Choose your game under Listen to for game audio only.";
             if (live && !suspended && p().application && !gameFocused() && p().destination==0 && frame.running)
                 hint=L"Switch to the selected game to see cues.";
             if (const auto message=notice(); !message.empty()) hint=message;
@@ -684,7 +686,7 @@ void Controller::command(int id, bool shortcut) {
         if (i>=0 && i!=config.active) {stop(); pid=0; config.active=i;}
         break;
     }
-    case Action: start(false, !shortcut || GetForegroundWindow()==hwnd); break;
+    case Action: start(false, !shortcut); break;
     case BackToRadar: page=0; guide=false; break;
     case DemoOut: if (live) page=2; else start(true); break;
     case Demo:

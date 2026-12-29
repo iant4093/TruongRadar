@@ -1,5 +1,6 @@
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #define wWinMain testEntryPoint
 #include "../src/main.cpp"
@@ -109,6 +110,7 @@ static void exercise(Controller& c) {
     assert(c.guide && GetDlgItem(h, GuideBack));
     click(GuideBack);
     assert(!c.guide);
+    std::puts("Checking profile editing and background shortcuts");
     click(Profiles);
     click(NewProfile);
     // A shortcut from the game must leave an unfinished edit in the
@@ -133,6 +135,7 @@ static void exercise(Controller& c) {
     assert(c.config.profiles.size()==3 && c.p().name==L"Second");
     click(Radar);
     const auto hardware=c.displays;
+    std::puts("Checking missing displays and unresolved sources");
     c.displays={{{0,0,1280,720},L"test",L"Test",true}};
     c.p().monitor=L"removed";
     c.p().companionMonitor=L"test";
@@ -163,6 +166,7 @@ static void exercise(Controller& c) {
     assert(!IsWindowVisible(h) && !c.live && !c.pid && c.note.find(L"display")!=wstring::npos);
     c.p().monitor.clear();
     c.smoke=true;
+    std::puts("Checking display demo and pause");
     click(DemoPlay);
     assert(c.playing && !c.live && !c.capture.frame().running);
     click(DemoPlay);
@@ -186,6 +190,7 @@ static void exercise(Controller& c) {
     assert(c.p().destination==2 && !c.companion.handle() && c.overlay.handle());
     click(DemoOut);
     assert(!c.previewOut && !c.overlay.handle() && !c.companion.handle());
+    std::puts("Checking process identity and app exit");
     // No process exists for this PID. No render stream may ever be opened.
     c.pid=0xffffffffu; c.selectedCreation=1; c.p().destination=0;
     click(Action);
@@ -225,6 +230,7 @@ static void exercise(Controller& c) {
     c.tick();
     assert(!c.live && !c.suspended && !c.hiddenApp && !c.pid && !c.note.empty());
     assert(!c.foreground && !c.timerInterval);
+    std::puts("Checking display changes and suspend");
     // A display change or suspend must tear down all cues. Resuming must
     // never implicitly restore capture, including while using the demo.
     click(DemoOut);
@@ -265,6 +271,10 @@ static void exercise(Controller& c) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    // Keep assertions in the CI log even on hosts without a desktop.
+    std::setvbuf(stdout,nullptr,_IONBF,0);
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
     if (argc==3 && std::wstring(argv[1])==L"--exit-event") {
         AppHandle event(OpenEventW(SYNCHRONIZE,FALSE,argv[2]));
         return event && WaitForSingleObject(event.get(),15000)==WAIT_OBJECT_0 ? 0 : 1;
