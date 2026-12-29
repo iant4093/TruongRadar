@@ -505,11 +505,11 @@ struct Capture::State {
         }
         while (WaitForSingleObject(cancel.get(), 0) == WAIT_TIMEOUT) {
             if (process && WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT)
-                return fail(L"App closed. Select it again.");
+                return fail(L"App closed. Reopen it and start the radar again.");
             const HRESULT hr = open(id, pid, process.get());
             if (WaitForSingleObject(cancel.get(), 0) != WAIT_TIMEOUT) return;
             if (process && WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT)
-                return fail(L"App closed. Select it again.");
+                return fail(L"App closed. Reopen it and start the radar again.");
             if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED) {
                 status(L"Reconnecting…");
                 WaitForSingleObject(cancel.get(), 150);

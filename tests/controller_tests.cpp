@@ -41,9 +41,15 @@ static void exercise(Controller& c) {
     SendMessageW(h,WM_EXITMENULOOP,1,0);
     assert(c.cadence.handle());
     SendMessageW(h,WM_ENTERSIZEMOVE,0,0);
-    assert(!c.cadence.handle() && KillTimer(h,Timer));
+    assert(!c.cadence.handle() && c.timerInterval==1000u/c.config.rate);
+    // A resize must leave an already due tick available even when the
+    // next resize arrives before Windows dispatches WM_TIMER.
+    Sleep(100);
+    SendMessageW(h,WM_SIZE,SIZE_RESTORED,MAKELPARAM(1024,675));
+    MSG due{};
+    assert(PeekMessageW(&due,h,WM_TIMER,WM_TIMER,PM_REMOVE) && due.hwnd==h && due.wParam==Timer);
     SendMessageW(h,WM_EXITSIZEMOVE,0,0);
-    assert(c.cadence.handle());
+    assert(c.cadence.handle() && !c.timerInterval && !KillTimer(h,Timer));
     const LONG away=GetSystemMetrics(SM_XVIRTUALSCREEN)+GetSystemMetrics(SM_CXVIRTUALSCREEN)+200;
     c.companion.show(h,{away,0,away+1280,720},true,c.opts());
     HWND companion=c.companion.handle();
@@ -157,8 +163,7 @@ static void exercise(Controller& c) {
     assert(c.sample().level==still.level && !c.playing && c.previewOut);
     click(Radar);
     click(DemoPlay);
-    assert(c.previewOut && c.playing && KillTimer(h,Timer));
-    c.timer();
+    assert(c.previewOut && c.playing && c.timerInterval==33);
     c.handle(WM_APP+7,0,0);
     assert(c.p().destination==2 && !c.companion.handle() && c.overlay.handle());
     click(DemoOut);
@@ -187,9 +192,21 @@ static void exercise(Controller& c) {
     assert(!watchApp(c.pid,c.selectedCreation+1));
     click(Action);
     assert(c.live && c.suspended && c.hiddenApp && !c.capture.frame().running);
+    assert(c.timerInterval==180 && !c.cadence.handle());
+    // Simulate notification delivery without bringing anything to the
+    // foreground. Restricted desktops can reject event subscriptions.
+    if (auto watch=c.foreground.get()) {
+        foregroundChanged(watch,EVENT_SYSTEM_FOREGROUND,nullptr,0,0,0,0);
+        MSG wake{};
+        assert(PeekMessageW(&wake,nullptr,GameForeground,GameForeground,PM_REMOVE));
+        assert(!wake.hwnd && wake.wParam==reinterpret_cast<WPARAM>(watch));
+        c.tick();
+        assert(c.foreground.get()==watch && c.suspended && !c.capture.frame().running);
+    }
     assert(SetEvent(exitEvent.get()) && WaitForSingleObject(process.get(),10000)==WAIT_OBJECT_0);
     c.tick();
     assert(!c.live && !c.suspended && !c.hiddenApp && !c.pid && !c.note.empty());
+    assert(!c.foreground && !c.timerInterval);
     // A display change or suspend must tear down all cues. Resuming must
     // never implicitly restore capture, including while using the demo.
     click(DemoOut);

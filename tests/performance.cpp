@@ -91,7 +91,7 @@ struct Workload {
         if (large) {
             p.view.radius=300;
             p.view.thickness=30;
-            p.view.emphasis=1;
+            p.view.emphasis=3;
             p.view.indicator=true;
         }
         if (dest!=1) {

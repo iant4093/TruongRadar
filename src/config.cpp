@@ -125,7 +125,7 @@ Config load() {
             v.opacity = number(o, L"opacity", 90, 15, 100);
             v.x = number(o, L"x", 0, -8192, 8192); v.y = number(o, L"y", 0, -8192, 8192);
             v.color = number(o, L"color", RGB(102,232,206), 0, 0xffffff);
-            v.emphasis = number(o, L"emphasis", 0, 0, 2);
+            v.emphasis = number(o, L"emphasis", 0, 0, 3);
             v.contrast = o.GetNamedBoolean(L"contrast", true);
             v.indicator = o.GetNamedBoolean(L"indicator", false);
             v.reduced = o.GetNamedBoolean(L"reduced", false);

@@ -10,11 +10,13 @@
 #include <utility>
 #include <chrono>
 #include <optional>
+#include <type_traits>
 
 namespace radar {
 constexpr wchar_t WindowClass[] = L"TruongRadar.Main";
 constexpr UINT TrayMessage = WM_APP + 25;
 constexpr UINT ShowMain = WM_APP + 26;
+constexpr UINT GameForeground = WM_APP + 27;
 constexpr UINT Timer = 1;
 const vector<wstring> styles{L"Center arcs",L"Screen edges",L"Mini radar"};
 const vector<wstring> modes{L"Balanced",L"Quiet",L"Continuous"};
@@ -23,7 +25,7 @@ const vector<wstring> coverages{L"Left and right",L"Speaker map",L"Activity only
 const vector<wstring> themes{L"Default",L"Graphite",L"Nord",L"Midnight",L"Ocean",L"Forest",L"Mocha",L"Plum",L"Rosé",L"Solar"};
 const vector<wstring> demos{L"Mixed sounds",L"Left and right",L"Surround sweep",L"Overlapping sounds"};
 const vector<wstring> shortcuts{L"Off",L"Ctrl + Alt + R",L"Ctrl + Shift + F9",L"Alt + Shift + R",L"Ctrl + Alt + F10"};
-const vector<wstring> sides{L"Equal",L"Stronger left",L"Stronger right"};
+const vector<wstring> sides{L"Equal",L"Stronger left",L"Stronger right",L"Stronger cue"};
 const vector<wstring> swatchNames{L"Mint",L"Sky",L"Amber",L"Coral",L"Lilac",L"White",L"Lime",L"Pink"};
 constexpr COLORREF swatches[]{RGB(102,232,206),RGB(95,194,255),RGB(255,198,85),RGB(255,119,91),
                               RGB(187,163,255),RGB(255,255,255),RGB(185,252,85),RGB(255,143,197)};
@@ -38,15 +40,24 @@ static void openUrl(HWND window,const wchar_t* url) {
         MessageBoxW(window,url,L"Could not open this link",MB_OK|MB_ICONWARNING);
 }
 
+// Out-of-context events run on the subscribing UI thread. Defer work to
+// the normal loop so an accessibility callback never reenters capture.
+static void CALLBACK foregroundChanged(HWINEVENTHOOK subscription,DWORD,HWND,LONG,LONG,DWORD,DWORD) {
+    PostThreadMessageW(GetCurrentThreadId(),GameForeground,reinterpret_cast<WPARAM>(subscription),0);
+}
+
 class Controller : public Surface {
 public:
     Config config;
     std::optional<Config> saved;
     Capture capture;
     AppHandle hiddenApp;
+    std::unique_ptr<std::remove_pointer_t<HWINEVENTHOOK>,decltype(&UnhookWinEvent)>
+        foreground{nullptr,UnhookWinEvent};
     Envelope envelope;
     Visual overlay, companion, previewPanel;
     Cadence cadence;
+    UINT timerInterval{};
     bool popup=false, sizing=false, modal=false, companionModal=false;
     Frame frame{};
     vector<ScreenInfo> displays;
@@ -146,6 +157,9 @@ public:
     }
     void showMain() {
         ShowWindow(hwnd,IsIconic(hwnd)?SW_RESTORE:SW_SHOW);
+        // A hidden tray launch can override the first ShowWindow call.
+        // An explicit request to open the controls must still work.
+        if (!IsWindowVisible(hwnd)) ShowWindow(hwnd,SW_SHOW);
         SetForegroundWindow(hwnd);
     }
     void trayMenu() {
@@ -170,29 +184,36 @@ public:
         saveFailed=!save(config);
         if (!saveFailed) saved=config;
     }
+    void windowTimer(UINT interval) {
+        // Replacing a timer restarts its countdown. A stream of WM_SIZEs
+        // during an interactive resize must not postpone the fallback tick.
+        if (interval==timerInterval) return;
+        if (timerInterval) KillTimer(hwnd,Timer);
+        timerInterval=interval && SetTimer(hwnd,Timer,interval,nullptr)?interval:0;
+    }
     void timer() {
-        KillTimer(hwnd,Timer);
         const bool needed=live || (playing && (previewOut || (page<2 && IsWindowVisible(hwnd) && !IsIconic(hwnd))));
         // Windows dispatches modal dialog, menu and resize messages in a
         // separate loop. Only use the precise clock in our own live loop.
-        if (live && !suspended && !popup && !sizing && !modal && !companionModal && cadence.start(config.rate)) return;
-        cadence.stop();
-        if (needed) {
-            SetTimer(hwnd,Timer,suspended?180:live?std::max(8,1000/config.rate):33,nullptr);
+        if (live && !suspended && !popup && !sizing && !modal && !companionModal && cadence.start(config.rate)) {
+            windowTimer(0);
+            return;
         }
+        cadence.stop();
+        windowTimer(!needed?0:suspended?180:live?std::max(8,1000/config.rate):33);
     }
     void onDeadline() {
         cadence.advance();
-        if (!cadence.handle()) SetTimer(hwnd,Timer,1000/config.rate,nullptr);
+        if (!cadence.handle()) windowTimer(1000/config.rate);
         tick();
     }
     void stop(bool lost=false) {
         // On the next manual start, re-resolve the executable instead of using a stale session.
         if (live && p().application) { pid=0; selectedCreation=0; }
-        hiddenApp.reset();
+        foreground.reset(); hiddenApp.reset();
         live=playing=previewOut=suspended=overlayVisible=companionClosed=false;
         cadence.stop();
-        KillTimer(hwnd,Timer);
+        windowTimer(0);
         if (lost) overlay.captureLost(); else overlay.hide();
         companion.hide(); capture.stop(); envelope={}; frame={};
         demoPause=0; lastStatus.clear();
@@ -276,13 +297,22 @@ public:
                 } else capture.start(p().device,p().application?pid:0,p().application?selectedCreation:0);
                 timer();
             }
-            // The capture worker normally detects an app exit. Keep only a
-            // lifetime handle while every view is hidden and audio is stopped.
+            // Detect app exit even when every view and audio capture are off.
             if (suspended && p().application) {
                 if (!hiddenApp) hiddenApp=watchApp(pid,selectedCreation);
                 if (!hiddenApp || WaitForSingleObject(hiddenApp.get(),0)!=WAIT_TIMEOUT) {
                     note=L"App closed or unavailable. Start again to reconnect."; stop(); layout(); return;
                 }
+            }
+            // Listen only for the validated game's return. The slow timer
+            // remains a fallback for missed notifications and process exit.
+            if (!hiddenApp || p().destination==1) foreground.reset();
+            else if (!foreground && pid) {
+                foreground.reset(SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,
+                    nullptr,foregroundChanged,pid,0,WINEVENT_OUTOFCONTEXT));
+                // Focus may have returned between the first check and registration.
+                if (foreground && gameFocused())
+                    PostThreadMessageW(GetCurrentThreadId(),GameForeground,reinterpret_cast<WPARAM>(foreground.get()),0);
             }
             if (!suspended) {
                 frame=envelope.update(capture.frame(),p(),GetTickCount64());
@@ -469,7 +499,7 @@ void Controller::layout() {
     describe(ControlStatus,L"Switch between constant overlay status and a brief message on connection changes.");
     describe(DemoOut,live?L"Choose audio source and coverage.":previewOut?L"Close the demo on your display.":
         L"Try a silent overlay or separate window. The preview does not use audio.");
-    describe(Emphasis,L"Give sounds on one side a brighter outline without changing headphone volume.");
+    describe(Emphasis,L"Highlight one side or choose Stronger cue to outline whichever side has a clearly stronger visual cue. Headphone volume stays unchanged.");
     describe(Placement,L"Move the overlay horizontally or vertically. The separate window stays centered.");
     describe(GuideBack,L"For surround, choose an output with separate channels. Check the route using the opt-in tests and compare a familiar scene. Use left and right for stereo.");
     if (focus>0 && !elements.contains(focus) && !editing && GetForegroundWindow()==hwnd)
@@ -508,7 +538,8 @@ void Controller::paint(HDC dc) {
             text(dc,hint,box(mid,btm-97,end-mid,45),pal.dim,13,400,DT_LEFT,true);
         } else if (p().view.style==1) {
             text(dc,L"Bars fit the edges of your display.",box(mid+4,199,end-mid-8,42),pal.dim);
-            text(dc,L"Use Emphasis to highlight either side.",box(mid+4,439,end-mid-8,42),pal.dim);
+            text(dc,p().view.emphasis==3?L"A brighter outline marks the stronger cue.":L"Use Emphasis to highlight either side.",
+                 box(mid+4,439,end-mid-8,42),pal.dim);
         }
     } else if (page==2) {
         if (guide) {
@@ -551,7 +582,7 @@ void Controller::paint(HDC dc) {
             text(dc,L"Start radar reuses your saved app when one session matches. Otherwise, choose it again.",box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
         } else text(dc,L"Use a unique name up to 40 characters long.",box(left,272,content,34),pal.dim);
     } else {
-        text(dc,L"TruongRadar  ·  0.2.3",box(left,439,content-205,34),pal.ink,18,600);
+        text(dc,L"TruongRadar  ·  0.3.0-rc.1",box(left,439,content-205,34),pal.ink,18,600);
         const wchar_t* info=config.readOnly?
             L"Could not read settings.json. Your original file is untouched. To start fresh, quit the app, rename the file in the settings folder and reopen TruongRadar.":
             saveFailed?L"Could not save changes. Make sure the settings folder is writable and has free space.":
@@ -850,7 +881,7 @@ LRESULT Controller::handle(UINT msg,WPARAM w,LPARAM l) {
         sizing=msg==WM_ENTERSIZEMOVE; timer(); break;
     case WM_ENABLE: modal=!w; timer(); break;
     case Visual::modalMessage: companionModal=w!=0; timer(); return 0;
-    case WM_TIMER: if (w==Timer && !cadence.handle()) tick(); return 0;
+    case WM_TIMER: if (w==Timer && timerInterval) tick(); return 0;
     case WM_HOTKEY: if (w==1 && IsWindowEnabled(hwnd)) command(Action); return 0;
     case WM_APP+7:
         if (p().destination==2) {companionClosed=true; companion.hide();}
@@ -955,7 +986,7 @@ int run(HINSTANCE instance,const wstring& args) {
             if (result==WAIT_FAILED) {
                 if (deadline) {
                     c.cadence.stop();
-                    SetTimer(h,Timer,1000/c.config.rate,nullptr);
+                    c.windowTimer(1000/c.config.rate);
                 }
                 if (GetMessageW(&msg,nullptr,0,0)<=0) break;
             } else {
@@ -965,6 +996,11 @@ int run(HINSTANCE instance,const wstring& args) {
             }
         }
         if (msg.message==WM_QUIT) break;
+        if (!msg.hwnd && msg.message==GameForeground) {
+            if (c.suspended && c.foreground && msg.wParam==reinterpret_cast<WPARAM>(c.foreground.get())
+                    && c.gameFocused()) c.tick();
+            continue;
+        }
         if (msg.message==WM_KEYDOWN && IsWindowEnabled(h) && (msg.hwnd==h||IsChild(h,msg.hwnd))) {
             if (GetKeyState(VK_CONTROL)<0) {
                 if (msg.wParam=='Q') {c.command(Exit);continue;}

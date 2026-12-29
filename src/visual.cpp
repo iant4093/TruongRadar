@@ -214,25 +214,41 @@ struct Cue {
     Color fill, glow, keyline, highlight;
     bool contrast, emphasize;
 };
+// Compare the displayed strengths, including gain and persistence. Ramp the
+// outline in gradually so a nearly centered sound cannot alternate highlights.
+// Center, rear center and undirected activity never supply a side.
+float sideEmphasis(const Frame& frame, int channel, int mode) {
+    const bool left = channel == 0 || channel == 6 || channel == 7;
+    const bool right = channel >= 2 && channel <= 4;
+    if (mode != 3)
+        return (mode == 1 && left) || (mode == 2 && right) ? 1.f : 0.f;
+    if (!left && !right) return 0.f;
+    const auto& v = frame.level;
+    const float opposite = left ? std::max({unit(v[2]), unit(v[3]), unit(v[4])})
+                                : std::max({unit(v[0]), unit(v[6]), unit(v[7])});
+    return unit((unit(v[channel]) - opposite - .04f) / .06f);
+}
 Cue cue(const Frame& frame, int channel, const Layout& box, const Options& o) {
     const float strength = unit(frame.level[channel]);
     const float attack = o.reduced ? 0.f : unit(frame.accent[channel]);
-    const bool emphasize = (o.emphasis == 1 && (channel == 0 || channel == 6 || channel == 7))
-        || (o.emphasis == 2 && channel >= 2 && channel <= 4);
+    const float extra = sideEmphasis(frame, channel, o.emphasis);
+    const bool emphasize = extra > 0;
     const float alpha = std::clamp(o.opacity, 0, 100) / 100.f;
     const float width = std::max(1.f, box.weight * (.58f + .42f * strength + .16f * attack));
     if (box.highContrast) {
         const auto foreground = tint(GetSysColor(COLOR_WINDOWTEXT));
+        auto highlight = foreground;
+        highlight.a *= extra;
         return {strength, std::max(width, 3.f * box.scale), std::max(1.5f, box.scale * 1.5f),
-                foreground, ink(0, 0), tint(GetSysColor(COLOR_WINDOW)), foreground, true, emphasize};
+                foreground, ink(0, 0), tint(GetSysColor(COLOR_WINDOW)), highlight, true, emphasize};
     }
     auto fill = tint(o.color, (.52f + .40f * strength + .14f * attack) * alpha);
     fill.r += (1.f - fill.r) * attack * .23f;
     fill.g += (1.f - fill.g) * attack * .23f;
     fill.b += (1.f - fill.b) * attack * .23f;
     auto glow = tint(o.color, (.075f + .075f * attack) * alpha);
-    return {strength, width, std::max(1.f, box.scale) * (emphasize ? 2.f : 1.f),
-            fill, glow, ink(0x04080a, fill.a), ink(0xffffff, fill.a * .84f), o.contrast, emphasize};
+    return {strength, width, std::max(1.f, box.scale) * (1.f + extra),
+            fill, glow, ink(0x04080a, fill.a), ink(0xffffff, fill.a * .84f * extra), o.contrast, emphasize};
 }
 
 void paintRing(auto& cv, Point c, float r, const Cue& q) {
@@ -826,7 +842,7 @@ struct Visual::Impl {
     bool cacheAttempted{};
     RECT screen{}, normal{};
     UINT savedDpi{};
-    bool companion{}, preview{}, retry{}, refreshPending{};
+    bool companion{}, preview{}, retry{}, refreshPending{}, panelDeferred{};
     bool menuOpen{}, moving{};
     Options opts;
     Frame frame;
@@ -986,7 +1002,13 @@ struct Visual::Impl {
             prepareBackdrop(box);
             target->BeginDraw();
             scene(cv, box, frame, opts, view, backdrop.Get());
-            if (SUCCEEDED(target->EndDraw())) return;
+            if (SUCCEEDED(target->EndDraw())) {
+                // Consume the result for this presentation. A subsequent
+                // CheckWindowState then reports current occlusion.
+                target->CheckWindowState();
+                panelDeferred = false;
+                return;
+            }
             discardBackdrop();
             target.Reset();
         }
@@ -1160,7 +1182,7 @@ struct Visual::Impl {
         savedDpi = 0;
         coverage = 0;
         frame = {};
-        retry = refreshPending = false;
+        retry = refreshPending = panelDeferred = false;
     }
 };
 
@@ -1260,13 +1282,14 @@ void Visual::update(const Frame& frame, const Options& opts, int coverage) {
     const bool same = frame.running == v.frame.running && frame.failed == v.frame.failed &&
         frame.channels == v.frame.channels &&
         (!frame.running || (frame.level == v.frame.level && frame.accent == v.frame.accent));
-    if (!redraw && same && v.frame.status == frame.status && v.frame.mask == frame.mask) return;
+    if (!redraw && !v.panelDeferred && same && v.frame.status == frame.status && v.frame.mask == frame.mask) return;
     unsigned changed = 0x1ffu;
     if (!v.companion && !v.preview && !redraw && frame.running == v.frame.running &&
         frame.channels == v.frame.channels && (opts.style == 1 || opts.reduced)) {
         changed = 0;
         for (unsigned i = 0; i < 9; ++i) {
             if (frame.level[i] != v.frame.level[i] ||
+                (opts.emphasis == 3 && sideEmphasis(frame, i, 3) != sideEmphasis(v.frame, i, 3)) ||
                 (!opts.reduced && frame.accent[i] != v.frame.accent[i]))
                 changed |= 1u << i;
         }
@@ -1275,6 +1298,18 @@ void Visual::update(const Frame& frame, const Options& opts, int coverage) {
     v.frame = frame;
     v.opts = opts;
     if (v.companion||v.preview) {
+        // A covered live panel can keep its latest data without submitting
+        // another frame. Recheck every tick, even after the signal settles.
+        // Offscreen benchmarks must still perform all drawing work.
+#ifndef TRUONGRADAR_BENCHMARK
+        if (v.target && frame.running && frame.status != L"Visual demo" &&
+            frame.status != L"Silent preview" &&
+            (v.target->CheckWindowState() & D2D1_WINDOW_STATE_OCCLUDED)) {
+            v.panelDeferred = true;
+            return;
+        }
+#endif
+        v.panelDeferred = false;
         if (!IsIconic(v.window)) InvalidateRect(v.window, nullptr, FALSE);
     } else if ((!same && changed) || redraw) {
         v.drawOverlay(redraw, changed);

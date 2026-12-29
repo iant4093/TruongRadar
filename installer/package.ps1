@@ -22,8 +22,9 @@ $version = '{0}.{1}.{2}' -f $info.FileMajorPart, $info.FileMinorPart, $info.File
 if ($version -eq '0.0.0' -or $info.FilePrivatePart -ne 0) {
     throw 'Expected a versioned TruongRadar.exe (major.minor.patch.0). Run build.ps1 before packaging.'
 }
-if ($info.FileVersion -ne $version -or $info.ProductVersion -ne $version) {
-    throw "Windows file and product version strings must match $version."
+$product = $info.ProductVersion
+if ($info.FileVersion -cne $version -or $product -cnotmatch ('^' + [regex]::Escape($version) + '(?:-rc\.[1-9][0-9]*)?\z')) {
+    throw "Expected file version $version and matching product version with an optional -rc.N suffix."
 }
 
 function New-X64Installer {
@@ -46,7 +47,7 @@ function New-X64Installer {
                        '/NORESTART', '/NOCLOSEAPPLICATIONS', '/NOTASKS', ('/DIR="{0}"' -f $compilerDir))
         $process = Start-Process -FilePath $archive -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
         if ($process.ExitCode -ne 0) { throw "Inno Setup extraction failed with code $($process.ExitCode)." }
-        & (Join-Path $compilerDir 'ISCC.exe') /Q "/DAppVersion=$version" (Join-Path $PSScriptRoot 'TruongRadar.iss')
+        & (Join-Path $compilerDir 'ISCC.exe') /Q "/DAppVersion=$version" "/DProductVersion=$product" (Join-Path $PSScriptRoot 'TruongRadar.iss')
         if ($LASTEXITCODE -ne 0) { throw "ISCC failed with code $LASTEXITCODE." }
     } finally {
         if (Test-Path -LiteralPath $compilerDir) {
@@ -70,5 +71,5 @@ $sums = foreach ($file in $packages) {
     "$hash  $file"
 }
 Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS') -Value (($sums -join [char]10) + [char]10) -Encoding ascii -NoNewline
-Write-Host "Packaged TruongRadar $version for Windows $Arch"
+Write-Host "Packaged TruongRadar $product for Windows $Arch"
 $sums

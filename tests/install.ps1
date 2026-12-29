@@ -62,6 +62,11 @@ try {
         Write-Host 'Verified ARM64 checksum, ZIP contents and startup.'
         return
     }
+    $version = (Get-Item -LiteralPath (Join-Path $portable 'TruongRadar.exe')).VersionInfo.ProductVersion
+    # Inno Setup pads the version resource to a fixed width with spaces.
+    if (!$version -or (Get-Item -LiteralPath $setup).VersionInfo.ProductVersion.TrimEnd(' ') -cne $version) {
+        throw 'Installer and app product versions differ.'
+    }
     # The installer must preserve preferences and any user-owned files.
     $settings = Join-Path $env:TRUONGRADAR_TEST_DIR 'settings.json'
     Set-Content -LiteralPath $settings -Value '{"version":1,"profiles":[{"name":"Keep this profile"}]}'
@@ -71,15 +76,15 @@ try {
         if ($TestUpgrade) {
             # This known release supports /UNREGISTERED. Never run an
             # arbitrary historical installer on the developer's account.
-            $previous = Join-Path $sandbox 'TruongRadar-0.2.2.exe'
-            $url = 'https://github.com/iant4093/TruongRadar/releases/download/v0.2.2/TruongRadar-Windows-Setup.exe'
+            $previous = Join-Path $sandbox 'TruongRadar-0.2.3.exe'
+            $url = 'https://github.com/iant4093/TruongRadar/releases/download/v0.2.3/TruongRadar-Windows-Setup.exe'
             Invoke-WebRequest -Uri $url -OutFile $previous -MaximumRetryCount 2
-            if ((Get-FileHash -LiteralPath $previous).Hash -ne '97979aacd5a7f1b55fbff94899221211c92d385a1a510f6aeb098d0dbd944731') {
+            if ((Get-FileHash -LiteralPath $previous).Hash -ne '8b0f05fc5f6efb8a8cf6e86f6a932d285c5aecece1906aa1f874b8c86e849f14') {
                 throw 'Previous installer SHA-256 mismatch.'
             }
             Invoke-SetupProcess $previous $options
             $old = Get-Item -LiteralPath (Join-Path $install 'TruongRadar.exe')
-            if ($old.VersionInfo.FileVersion -ne '0.2.2') { throw 'Unexpected starting version.' }
+            if ($old.VersionInfo.FileVersion -ne '0.2.3') { throw 'Unexpected starting version.' }
             Set-Content -LiteralPath $personalFile -Value 'Preserve this file'
         }
         Invoke-SetupProcess $setup $options
@@ -102,7 +107,7 @@ try {
             @(Get-ChildItem -LiteralPath $install -Force).Count -ne 1) {
             throw 'Expected only the user-owned file after uninstall.'
         }
-        Write-Host 'Verified in-place upgrade from 0.2.2 and preservation of user files.'
+        Write-Host 'Verified in-place upgrade from 0.2.3 and preservation of user files.'
     } elseif (Test-Path -LiteralPath $install) { throw 'Uninstall left files behind.' }
     Write-Host 'Verified checksums, ZIP startup, isolated install, startup, repair and removal.'
 } finally {

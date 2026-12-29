@@ -17,13 +17,13 @@ on:
       version:
         description: Release tag matching the Windows app version
         type: string
-        default: v0.2.3
+        default: v0.3.0-rc.1
       prerelease:
         description: Mark as a preview for testing
         type: boolean
         default: true
       test_upgrade:
-        description: Also test an isolated x64 upgrade from the published v0.2.2 installer
+        description: Also test an isolated x64 upgrade from the published v0.2.3 installer
         type: boolean
         default: false
 
@@ -66,10 +66,12 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.publish
         env:
           REQUESTED: ${{ inputs.version }}
+          PREVIEW: ${{ inputs.prerelease }}
         run: |
           if ($env:GITHUB_REF -cne 'refs/heads/main') { throw 'Only main can publish.' }
           $v = (Get-Item -LiteralPath dist/TruongRadar.exe).VersionInfo
-          $version = '{0}.{1}.{2}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart
+          $version = $v.ProductVersion
+          if ($version -cne $v.FileVersion -and $env:PREVIEW -ne 'true') { throw 'Release candidates must be marked prerelease.' }
           if ($env:REQUESTED -cnotin @($version, "v$version")) { throw "Expected release tag v$version." }
           "tag=v$version" >> $env:GITHUB_OUTPUT
       - name: Package ZIP and x64 installer
@@ -141,7 +143,11 @@ jobs:
           title="TruongRadar $TAG"
           options=()
           if [[ "$PREVIEW" == true ]]; then
-            title="$title · Windows preview"
+            if [[ "$TAG" == *-rc.* ]]; then
+              title="$title · Windows release candidate"
+            else
+              title="$title · Windows preview"
+            fi
             options+=(--prerelease)
           fi
           cat > notes.md <<'NOTES'

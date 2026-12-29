@@ -4,8 +4,9 @@
 AppId=IanTruong.TruongRadar
 AppName=TruongRadar
 AppMutex={code:InstalledAppMutex}
-AppVersion={#AppVersion}
+AppVersion={#ProductVersion}
 VersionInfoVersion={#AppVersion}.0
+VersionInfoProductTextVersion={#ProductVersion}
 VersionInfoDescription=TruongRadar for Windows
 AppPublisher=Ian Truong
 AppPublisherURL=https://github.com/iant4093/TruongRadar

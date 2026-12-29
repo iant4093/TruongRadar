@@ -416,6 +416,50 @@ void overlayPixelTests(HWND owner, LONG left, bool large) {
         check(std::equal(dense.begin() + end - width / 2, dense.begin() + end,
                          image.data + end - width / 2), "unchanged right side stays intact");
     }
+    // In Stronger cue mode the far strip can gain or lose an outline even
+    // when its own level is unchanged. Exercise incremental updates in place.
+    const auto halfMatches = [&](const std::vector<DWORD>& reference, int x) {
+        for (int row = 0; row < height; ++row) {
+            const auto start = row * width + x;
+            if (!std::equal(reference.begin() + start, reference.begin() + start + width / 2,
+                            image.data + start)) return false;
+        }
+        return true;
+    };
+    for (bool reduced : {false, true}) {
+        opts.style = 1;
+        opts.reduced = reduced;
+        opts.emphasis = 0;
+        f.level = {};
+        f.level[7] = f.level[3] = .60f;
+        draw();
+        const std::vector<DWORD> equal(image.data, image.data + width * height);
+        opts.emphasis = 3;
+        draw();
+        check(std::equal(equal.begin(), equal.end(), image.data), "tied levels match Equal emphasis");
+        f.level[7] = .57f;
+        draw();
+        check(halfMatches(equal, width / 2), "small imbalance leaves right outline alone");
+        f.level[7] = .40f;
+        draw();
+        check(!halfMatches(equal, width / 2), "weaker left adds emphasis to unchanged right");
+        f.level[0] = .60f;
+        draw();
+        check(halfMatches(equal, width / 2), "front left tie cancels right emphasis");
+        f.level[0] = 0;
+        draw();
+        check(!halfMatches(equal, width / 2), "right emphasis returns when opposite corner clears");
+        f.level[7] = .80f;
+        draw();
+        check(halfMatches(equal, width / 2), "dominance reversal removes unchanged right outline");
+        const std::vector<DWORD> leftStrong(image.data, image.data + width * height);
+        f.level[3] = .95f;
+        draw();
+        check(!halfMatches(leftStrong, 0), "right takeover refreshes unchanged left strip");
+        f.level[3] = .60f;
+        draw();
+        check(std::equal(leftStrong.begin(), leftStrong.end(), image.data), "dominance flip is reversible");
+    }
     f.level = {};
     draw();
     check(blank(), "silence clears every layered cue");
