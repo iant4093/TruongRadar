@@ -129,6 +129,22 @@ static void exercise(Controller& c) {
         mono.channels=1; mono.mask=4;
         applyProfileCoverage(mono,c.p());
         assert(mono.level[8]==.83f && !mono.level[7]);
+        c.demo=sideCheckDemo;
+        assert(demos.at(c.demo)==L"Side check");
+        c.p().coverage=0;
+        c.p().gain=250;
+        for (int i=0; i<=4; ++i) {
+            c.demoPause=1200*i;
+            const auto filtered=c.sample();
+            assert((filtered.level[7]>0)==(i%4==0));
+            assert((filtered.level[3]>0)==(i%4==2));
+            assert(!filtered.level[8]);
+            c.p().mode=0;
+            const auto unfiltered=c.sample();
+            assert(unfiltered.level[7]>0 && unfiltered.level[3]>0);
+            c.p().mode=3;
+        }
+        c.demo=0; c.demoPause=0;
         c.p()=before;
     }
     {

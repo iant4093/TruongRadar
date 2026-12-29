@@ -23,7 +23,7 @@ const vector<wstring> modes{L"Balanced",L"Quiet",L"Continuous",L"Clear side"};
 const vector<wstring> destinations{L"Overlay",L"Separate window",L"Both"};
 const vector<wstring> coverages{L"Left and right",L"Speaker map",L"Activity only"};
 const vector<wstring> themes{L"Default",L"Graphite",L"Nord",L"Midnight",L"Ocean",L"Forest",L"Mocha",L"Plum",L"Rosé",L"Solar"};
-const vector<wstring> demos{L"Mixed sounds",L"Left and right",L"Surround sweep",L"Overlapping sounds"};
+const vector<wstring> demos{L"Mixed sounds",L"Left and right",L"Surround sweep",L"Overlapping sounds",L"Side check"};
 const vector<wstring> shortcuts{L"Off",L"Ctrl + Alt + R",L"Ctrl + Shift + F9",L"Alt + Shift + R",L"Ctrl + Alt + F10"};
 const vector<wstring> sides{L"Equal",L"Stronger left",L"Stronger right",L"Stronger cue"};
 const vector<wstring> swatchNames{L"Mint",L"Sky",L"Amber",L"Coral",L"Lilac",L"White",L"Lime",L"Pink"};
@@ -546,7 +546,11 @@ void Controller::paint(HDC dc) {
     text(dc,L"TruongRadar",box(60,28,126,38),pal.ink,17,600);
     text(dc,titles[page],box(left,21,content-200,39),pal.ink,27,600);
     const wchar_t* subtitle=desc[page];
-    if (page==0 && p().mode==3) {
+    if (page==0 && !live && demo==sideCheckDemo && p().coverage!=2) {
+        subtitle=p().mode==3
+            ?L"Watch for left, dark, right, dark. Equal levels keep both sides dark."
+            :L"Left and right take turns getting louder. Try Clear side to hide equal levels.";
+    } else if (page==0 && p().mode==3) {
         if (p().coverage==2 || (live && frame.running && !mappable(frame)))
             subtitle=L"Clear side filters left and right cues. Activity only stays unchanged.";
         else if (p().coverage==1 && (!live || !frame.running || frame.channels>2))

@@ -52,7 +52,7 @@ On x64, run the installer for your Windows account. On either architecture, extr
 
 ## Try it by sight
 
-1. On **Radar**, open **Mixed sounds** and select **Overlapping sounds**. The silent demo starts automatically. Watch for a brief left cue while the right stays lit.
+1. On **Radar**, choose **Balanced** under **Response**, then open **Mixed sounds** and select **Overlapping sounds**. The silent demo starts automatically. Watch for a brief left cue while the right stays lit. Switch to **Clear side** to see only the stronger right cue.
 2. Start your game and let it play audio. Under **Listen to**, select the game. Choose **Show on** and a display.
 3. Select **Start radar** and switch back to the game. Press **Ctrl + Alt + R** to pause or resume. By default, closing the controls sends the app to the system tray.
 
@@ -75,6 +75,8 @@ On x64, run the installer for your Windows account. On either architecture, extr
 | Move between pages using the keyboard | Press **Ctrl + 1** through **Ctrl + 5**. Use **Tab** to move between controls and **Enter** to select. |
 
 **Clear side** compares the two sides before sensitivity and persistence. A lead of 4 dB starts a cue, and 3 dB keeps it lit. Sounds below −54 dBFS are ignored. Switching sides clears the old cue immediately. A brief hit can appear for one refresh and fade for up to 60 ms in silence. The filter can hide a quieter second sound. Choose **Balanced** to see both. Mono, **Activity only** and discrete multichannel speaker maps keep their usual behavior.
+
+**Changes being tested after RC2** · A new lead between 4 and 6 dB needs a second reading 8 ms later to reduce brief flashes. A lead of at least 6 dB still lights up immediately. In the new **Side check** silent demo, choose **Left and right** coverage and **Clear side**. Watch for left, dark, right, dark. Both channels stay active throughout the demo. They have the same strength during the dark intervals.
 
 ## Troubleshooting
 
@@ -136,5 +138,7 @@ For a heavier workload, add a final `1` after the height. This selects a 300 px 
 - **Paced** uses the live display clock. Check `hz_observed`, `p95_gap_ms` between frame starts and `p95_ms` for processing and drawing. Windows CPU counters can miss short bursts of work in paced runs.
 
 Results depend on hardware and display settings. These tests exclude live device capture, game load, desktop composition and the time until pixels appear on a monitor.
+
+To compare the native Windows runners, start **Actions → CI → Run workflow** with the benchmark option enabled. The performance CSV for each architecture includes 576 replay cases at 30 and 60 Hz, with and without the preview, plus one 15-second paced run of Clear side using stereo and screen edges. CPU percentages refer to the logical processors on that runner.
 
 TruongRadar is licensed under the [MIT License](LICENSE).

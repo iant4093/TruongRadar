@@ -89,6 +89,7 @@ struct Envelope {
 };
 
 // Visual demonstration only. There is no test playback here.
+inline constexpr int sideCheckDemo = 4;
 inline Frame example(uint64_t ms, int preset) {
     Frame f;
     f.running = true;
@@ -106,6 +107,13 @@ inline Frame example(uint64_t ms, int preset) {
         // Standard 7.1 has rear left and right but no rear-center speaker.
         constexpr std::array<size_t, 7> sweep{0, 1, 2, 3, 4, 6, 7};
         f.level[sweep[(ms / 720) % sweep.size()]] = .9f;
+    } else if (preset == sideCheckDemo) {
+        // Keep both channels audible throughout so the filter itself is
+        // responsible for the dark intervals, even at maximum sensitivity.
+        f.channels = 2; f.mask = 3;
+        const auto step = (ms / 1200) % 4;
+        f.level[7] = step == 0 ? .76f : .61f;
+        f.level[3] = step == 2 ? .76f : .61f;
     } else {
         f.channels = 2; f.mask = 3;
         f.level[3] = .8f;
