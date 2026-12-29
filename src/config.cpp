@@ -113,7 +113,7 @@ Config load() {
             if (!p.application && (!o.HasKey(L"device") ||
                 o.GetNamedValue(L"device").ValueType()!=JsonValueType::String ||
                 p.device.find(L'\0')!=wstring::npos)) return unavailable();
-            p.mode = number(o, L"mode", 0, 0, 2); p.gain = number(o, L"gain", 100, 25, 250);
+            p.mode = number(o, L"mode", 0, 0, 3); p.gain = number(o, L"gain", 100, 25, 250);
             p.trail = number(o, L"trail", 180, 0, 800);
             p.destination = number(o, L"destination", 0, 0, 2);
             p.coverage = number(o, L"coverage", 0, 0, 2);

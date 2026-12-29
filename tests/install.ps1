@@ -76,15 +76,15 @@ try {
         if ($TestUpgrade) {
             # This known release supports /UNREGISTERED. Never run an
             # arbitrary historical installer on the developer's account.
-            $previous = Join-Path $sandbox 'TruongRadar-0.2.3.exe'
-            $url = 'https://github.com/iant4093/TruongRadar/releases/download/v0.2.3/TruongRadar-Windows-Setup.exe'
+            $previous = Join-Path $sandbox 'TruongRadar-0.3.0-rc.1.exe'
+            $url = 'https://github.com/iant4093/TruongRadar/releases/download/v0.3.0-rc.1/TruongRadar-Windows-Setup.exe'
             Invoke-WebRequest -Uri $url -OutFile $previous -MaximumRetryCount 2
-            if ((Get-FileHash -LiteralPath $previous).Hash -ne '8b0f05fc5f6efb8a8cf6e86f6a932d285c5aecece1906aa1f874b8c86e849f14') {
+            if ((Get-FileHash -LiteralPath $previous).Hash -ne 'ec1aa5db5cf83ca16aa29b94db98c58a6cff7733f9cf0f2aef82b47eec3f5679') {
                 throw 'Previous installer SHA-256 mismatch.'
             }
             Invoke-SetupProcess $previous $options
             $old = Get-Item -LiteralPath (Join-Path $install 'TruongRadar.exe')
-            if ($old.VersionInfo.FileVersion -ne '0.2.3') { throw 'Unexpected starting version.' }
+            if ($old.VersionInfo.ProductVersion -cne '0.3.0-rc.1') { throw 'Unexpected starting version.' }
             Set-Content -LiteralPath $personalFile -Value 'Preserve this file'
         }
         Invoke-SetupProcess $setup $options
@@ -107,7 +107,7 @@ try {
             @(Get-ChildItem -LiteralPath $install -Force).Count -ne 1) {
             throw 'Expected only the user-owned file after uninstall.'
         }
-        Write-Host 'Verified in-place upgrade from 0.2.3 and preservation of user files.'
+        Write-Host 'Verified in-place upgrade from 0.3.0-rc.1 and preservation of user files.'
     } elseif (Test-Path -LiteralPath $install) { throw 'Uninstall left files behind.' }
     Write-Host 'Verified checksums, ZIP startup, isolated install, startup, repair and removal.'
 } finally {

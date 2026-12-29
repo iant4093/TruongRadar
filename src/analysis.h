@@ -1,5 +1,7 @@
 #pragma once
 
+#include "side.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -47,12 +49,16 @@ inline float readSample(const unsigned char* bytes, Encoding type) noexcept {
 
 struct Cues {
     std::array<float, 9> level{}, accent{};
+    SideCue side{};
 
     bool active() const noexcept {
         return std::any_of(level.begin(), level.end(), [](float x) { return x > 0; });
     }
 
     void include(const Cues& other) noexcept {
+        // Keep the most recent clear direction for this draw, even if the
+        // next hop is already quiet. A reversal replaces the whole cue.
+        if (other.side.index>0 || side.index<0) side=other.side;
         for (size_t i = 0; i < level.size(); ++i) {
             level[i] = std::max(level[i], other.level[i]);
             accent[i] = std::max(accent[i], other.accent[i]);
@@ -65,7 +71,7 @@ struct Cues {
 struct CueBuffer {
     static constexpr uint64_t lifetime = 80;
     Cues current{};
-    uint64_t updated{}, audible{}, discontinuities{};
+    uint64_t updated{}, audible{}, discontinuities{}, revision{};
 
 private:
     // One entry per distinct millisecond covers the full freshness window
@@ -108,6 +114,12 @@ public:
         if (!waiting()) return;
         std::unique_lock guard(mutex, std::try_to_lock);
         if (!guard) return;
+        // A response change can race the final packet or its delayed tail.
+        if (revision != shared.revision) {
+            size = 0;
+            audible = discontinuities = 0;
+            return;
+        }
         if (discontinuities) shared.discontinuity(discontinuities);
         if (size) {
             for (size_t i = 0; i < size; ++i) shared.remember(at(i).peaks, at(i).time);
@@ -121,6 +133,8 @@ public:
 
     Cues take(uint64_t now) noexcept {
         Cues result = now - updated <= lifetime ? current : Cues{};
+        // Repeating a stale winner would restart the short fade every tick.
+        result.side={};
         for (size_t i = 0; i < size; ++i)
             if (now - at(i).time <= lifetime) result.include(at(i).peaks);
         size = 0;
@@ -163,6 +177,7 @@ class Analyzer {
     std::array<int, 32> positions{};
     unsigned channels, hop, sampleRate, count = 0;
     uint64_t expectedStart = 0;
+    int previousSide = -1;
     bool tailRead = false;
     float lowRate, highRate;
 
@@ -307,6 +322,8 @@ class Analyzer {
                 result.accent[index] = std::max(result.accent[index], rise * std::min(1.f, 3.f * strength));
             }
         }
+        if (mode==3) result.side=clearSide(result.level,result.accent,previousSide);
+        previousSide=result.side.index;
     }
 
 public:
@@ -324,6 +341,7 @@ public:
         history = {};
         count = 0;
         expectedStart = 0;
+        previousSide = -1;
         tailRead = false;
     }
 

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 
 using namespace radar;
 using namespace radar::audio;
@@ -145,6 +146,17 @@ void stalledReader() {
     worker.tryPublish(gate, shared);
     check(shared.take(900).level == both.level && !shared.take(901).active(),
           "ring wrap preserves the inclusive freshness window");
+
+    worker.append(left, left, 902);
+    shared.discontinuity();
+    shared.revision = 4;
+    worker.tryPublish(gate, shared);
+    check(!worker.waiting() && !shared.take(903).active() && !shared.audible,
+          "a delayed reading from an earlier response cannot relight either side");
+    worker.revision = shared.revision;
+    worker.append(right, right, 904);
+    worker.tryPublish(gate, shared);
+    check(shared.take(905).level == right.level, "the new response can publish immediately");
 }
 
 void idleTail() {
@@ -272,6 +284,116 @@ void dynamics() {
     run(0, 0, 32);
     betweenDraws.include(out);
     check(!out.level[7] && betweenDraws.level[7] > .99f, "short peak retention");
+}
+
+// Exercise the real hop, packet maxima, worker handoff and UI envelope without
+// a device. Each packet spans two 8 ms hops, so its first hop may straddle a
+// change of direction and the second contains only the new input.
+struct ClearSideInput {
+    Analyzer analyzer;
+    CueBuffer worker, shared;
+    Cues current;
+    std::mutex lock;
+    Frame input;
+    Profile profile;
+    Envelope envelope;
+
+    explicit ClearSideInput(unsigned channels = 2, DWORD mask = 3) : analyzer(48000, channels, mask) {
+        input.running = true;
+        input.channels = static_cast<int>(channels);
+        input.mask = mask;
+        profile.mode = 3;
+        profile.trail = 700;
+    }
+
+    void append(uint64_t time, std::initializer_list<float> samples) {
+        check(samples.size() == static_cast<size_t>(input.channels), "Clear side fixture channel count");
+        std::vector<float> packet(768 * samples.size());
+        for (size_t i = 0; i < packet.size(); i += samples.size())
+            std::copy(samples.begin(), samples.end(), packet.data() + i);
+        Cues peaks;
+        check(analyzer.consume(reinterpret_cast<const unsigned char*>(packet.data()), 768,
+              Encoding::F32, sizeof(float), profile.mode, current, peaks), "Clear side analysis hop");
+        worker.append(current, peaks, time);
+    }
+
+    Frame take(uint64_t time) {
+        worker.tryPublish(lock, shared);
+        const auto cues = shared.take(time);
+        input.level = cues.level;
+        input.accent = cues.accent;
+        input.side = cues.side;
+        input.discontinuities = shared.discontinuities;
+        return envelope.update(input, profile, time);
+    }
+
+    Frame draw(uint64_t time, std::initializer_list<float> samples) {
+        append(time, samples);
+        return take(time);
+    }
+};
+
+void clearSidePipeline() {
+    const auto only = [](const Frame& f, int side) {
+        const int opposite = side == 7 ? 3 : 7;
+        return f.level[side] > .004f && !f.level[opposite] && !f.accent[opposite];
+    };
+    const auto neither = [](const Frame& f) {
+        return !f.level[7] && !f.level[3] && !f.accent[7] && !f.accent[3];
+    };
+    {
+        ClearSideInput in;
+        check(neither(in.draw(100, {.157f, .1f})), "3.92 dB cannot start Clear side");
+        check(only(in.draw(116, {.16f, .1f}), 7), "4.08 dB starts Clear side");
+        check(only(in.draw(132, {.142f, .1f}), 7), "3.05 dB holds an established lead");
+        in.draw(148, {.14f, .1f}); // allow one mixed window on release
+        check(neither(in.draw(164, {.14f, .1f})), "2.92 dB releases despite a long trail");
+        check(neither(in.draw(180, {.15f, .1f})), "released lead needs a new attack");
+    }
+    {
+        ClearSideInput in;
+        in.profile.gain = 250;
+        check(neither(in.draw(100, {.0018f, 0})), "gain cannot lift hiss past the -54 dBFS gate");
+        check(only(in.draw(116, {.0022f, 0}), 7), "signal above the floor can light a side");
+        check(only(in.draw(132, {.7f, .3f}), 7), "decide before gain clips both sides");
+        check(only(in.draw(148, {.1f, .4f}), 3), "reversal immediately clears old level and accent");
+        in.draw(164, {0, 0});
+        in.draw(180, {0, 0});
+        check(neither(in.draw(228, {0, 0})), "Clear side silence fades within 60 ms of the final peak");
+    }
+    {
+        ClearSideInput in;
+        in.append(100, {.9f, .1f});
+        in.append(100, {.01f, .2f});
+        check(only(in.take(100), 3), "same-tick L to R uses the newest lead, not the louder old peak");
+        in.append(116, {.3f, .01f});
+        in.append(132, {.3f, .3f});
+        check(only(in.take(133), 7), "one draw retains a brief clear side before a tie");
+        check(neither(in.draw(149, {.3f, .3f})), "continued tie clears both edges on the next draw");
+    }
+    {
+        ClearSideInput in(2, 0x600);
+        check(only(in.draw(100, {.01f, .4f}), 3), "side-pair stereo reports the right winner");
+        check(neither(in.take(164)), "cached levels cannot restart a spent Clear side fade");
+    }
+    {
+        ClearSideInput in;
+        in.profile.coverage = 2;
+        const auto activity = in.draw(100, {.2f, .01f});
+        check(neither(activity) && activity.level[8] > 0, "Activity only stays undirected");
+    }
+    {
+        ClearSideInput in(1, 4);
+        const auto mono = in.draw(100, {.2f});
+        check(neither(mono) && mono.level[8] > 0, "Clear side never invents a mono direction");
+    }
+    {
+        ClearSideInput in(8, 0x63f);
+        in.profile.coverage = 1;
+        const auto map = in.draw(100, {.2f, .1f, 0, .1f, .3f, 0, .4f, .1f});
+        check(map.level[0] && map.level[2] && map.level[8] && map.level[6] && map.level[7] && map.level[3],
+              "Clear side preserves simultaneous discrete speakers and neutral bass");
+    }
 }
 
 void routeCheck(unsigned rate, DWORD mask) {
@@ -511,6 +633,7 @@ int wmain(int argc, wchar_t** argv) {
     unsupported.mask = 0x604;
     check(!checkableLayout(unsupported), "surround control requires both front channels");
     dynamics();
+    clearSidePipeline();
     appMatching();
     invalidSource();
     std::puts("Audio format, packet equivalence, idle tails, handoff, direction, dynamics and capture scope checks passed.");

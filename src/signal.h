@@ -41,23 +41,47 @@ inline void applyCoverage(Frame& f, int coverage) {
     }
 }
 
+inline bool clearSideEnabled(const Frame& f, const Profile& p) {
+    return p.mode==3 && mappable(f) && p.coverage!=2 && (p.coverage==0 || f.channels==2);
+}
+
+inline void showSide(Frame& f, SideCue side) {
+    f.level={}; f.accent={};
+    if (side.index==7 || side.index==3) {
+        f.level[side.index]=side.level;
+        f.accent[side.index]=side.accent;
+    }
+}
+
+inline void applyClearSidePreview(Frame& f, const Profile& p) {
+    // A demo frame is a single instant, so it can be compared directly.
+    if (clearSideEnabled(f,p)) showSide(f,clearSide(f.level,f.accent));
+}
+
 struct Envelope {
     Frame last;
     uint64_t time = 0;
+    bool wasFiltered=false;
     Frame update(Frame f, const Profile& p, uint64_t now) {
         if (!f.running || f.failed) {
             *this = {};
             f.level = f.accent = {};
             return f;
         }
-        applyCoverage(f, p.coverage);
-        const bool same = sameStream(last, f) && f.discontinuities == last.discontinuities;
-        const float decay = same && p.trail ? float(now - time) / p.trail : 1.f;
+        const bool filtered=clearSideEnabled(f,p);
+        if (filtered) showSide(f,f.side);
+        else applyCoverage(f, p.coverage);
+        // A fresh cue replaces the old direction immediately. An audible
+        // tie goes dark. Only silence or a missing hop gets a short fade.
+        const bool same = sameStream(last, f) && f.discontinuities == last.discontinuities &&
+            filtered==wasFiltered && (!filtered || f.side.index<0);
+        const int trail=filtered?std::min(60,p.trail):p.trail;
+        const float decay = same && trail ? float(now - time) / trail : 1.f;
         for (size_t i = 0; i != f.level.size(); ++i) {
             f.level[i] = std::clamp(std::max(f.level[i] * p.gain / 100.f, last.level[i] - decay), 0.f, 1.f);
             f.accent[i] = std::clamp(std::max(f.accent[i], last.accent[i] - 1.6f * decay), 0.f, 1.f);
         }
-        last = f; time = now;
+        last = f; time = now; wasFiltered=filtered;
         return f;
     }
 };

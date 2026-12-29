@@ -295,7 +295,9 @@ std::optional<App> matchApp(const std::wstring& identity) {
 struct Capture::State {
     Handle cancel{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     std::thread worker;
-    std::atomic<int> mode{};
+    // Low two bits select the response. Higher bits distinguish even a
+    // round trip to the same response between two capture callbacks.
+    std::atomic<uint64_t> mode{};
     std::mutex lock;
     Frame snapshot;
     audio::CueBuffer shared;
@@ -303,6 +305,7 @@ struct Capture::State {
     void status(const wchar_t* text, const Format* format = nullptr, bool terminal = false) {
         std::lock_guard guard(lock);
         shared = {};
+        shared.revision = mode.load(std::memory_order_relaxed);
         const ULONGLONG nextStream = snapshot.streamId + 1;
         snapshot = {};
         snapshot.streamId = nextStream;
@@ -324,6 +327,7 @@ struct Capture::State {
         const auto cues = shared.take(now);
         result.level = cues.level;
         result.accent = cues.accent;
+        result.side = cues.side;
         result.discontinuities = shared.discontinuities;
         if (result.running && (!shared.audible || now - shared.audible > 700))
             result.status = L"Waiting for sound";
@@ -342,8 +346,9 @@ struct Capture::State {
         audio::Analyzer analyzer(format.rate, format.channels, format.mask);
         audio::Cues current;
         audio::CueBuffer queued;
+        queued.revision = mode.load(std::memory_order_relaxed);
         ULONGLONG lastPacket = 0;
-        int preset = 0;
+        int preset = static_cast<int>(queued.revision & 3u);
         constexpr DWORD tailWait = 20, idleWait = 100;
         const auto idle = [&](bool waited) {
             const auto age = GetTickCount64() - lastPacket;
@@ -415,6 +420,14 @@ struct Capture::State {
                     (10000000. / static_cast<double>(frequency.QuadPart)));
                 const auto start = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || timestamp > now ? 0 : timestamp;
                 const bool stale = start && now - start > 1200000;
+                const auto nextMode = mode.load(std::memory_order_relaxed);
+                if (queued.revision != nextMode) {
+                    analyzer.reset();
+                    queued = {};
+                    queued.revision = nextMode;
+                    preset = static_cast<int>(nextMode & 3u);
+                    current = {};
+                }
                 if (stale || (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) {
                     analyzer.reset();
                     queued.discontinuity();
@@ -422,7 +435,6 @@ struct Capture::State {
                 audio::Cues tail;
                 if (!stale && analyzer.beginPacket(start, frames, preset, tail))
                     queued.append({}, tail, lastPacket);
-                preset = mode.load(std::memory_order_relaxed);
                 audio::Cues peaks;
                 const bool measured = !stale && analyzer.consume(
                     flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : data,
@@ -554,7 +566,16 @@ void Capture::stop() {
     state->status(L"Paused");
 }
 
-void Capture::setMode(int mode) { state->mode.store(std::clamp(mode, 0, 2)); }
+void Capture::setMode(int mode) {
+    const auto choice = static_cast<uint64_t>(std::clamp(mode, 0, 3));
+    std::lock_guard guard(state->lock);
+    const auto old = state->mode.load(std::memory_order_relaxed);
+    if ((old & 3u) == choice) return;
+    const auto next = ((old & ~uint64_t{3}) + 4) | choice;
+    state->shared.discontinuity();
+    state->shared.revision = next;
+    state->mode.store(next, std::memory_order_relaxed);
+}
 Frame Capture::frame() { return state->read(); }
 
 } // namespace radar

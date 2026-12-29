@@ -101,6 +101,45 @@ static void exercise(Controller& c) {
     follows(Color,Radius); follows(Radius,Width);
     click(Radar);
     follows(DemoOut,SourcePick); follows(SourcePick,Destination);
+    {
+        // A frozen overlapping stereo demo must reflect the selected
+        // response without altering gain, persistence or visual emphasis.
+        const Profile before=c.p();
+        c.demo=3;
+        c.p().gain=250;
+        c.p().trail=700;
+        c.p().view.emphasis=3;
+        const auto both=c.sample();
+        assert(both.level[3]>0 && both.level[7]>0);
+        c.setResponse(3);
+        c.layout();
+        assert(c.elements.at(Mode).value==L"Clear side");
+        const auto right=c.sample();
+        assert(right.level[3]>0 && !right.level[7] && !right.accent[7]);
+
+        // Simulate an active stream without opening an audio client.
+        c.live=true;
+        c.frame=example(0,1);
+        c.frame.status=L"Live";
+        c.frame.streamId=42;
+        c.frame.accent[7]=1;
+        c.frame.side=clearSide(c.frame.level,c.frame.accent);
+        assert(c.envelope.update(c.frame,c.p(),1000).level[7]>0);
+        c.setResponse(-1);
+        c.setResponse(3);
+        assert(c.frame.level[7]>0 && c.p().mode==3);
+        c.setResponse(0);
+        assert(c.live && c.frame.running && c.frame.channels==2 && c.frame.mask==3 &&
+               c.frame.status==L"Live" && c.frame.streamId==42);
+        assert(c.frame.level==Frame{}.level && c.frame.accent==Frame{}.accent && c.frame.side.index<0);
+        assert(c.envelope.update(c.frame,c.p(),1001).level==Frame{}.level);
+        assert(c.p().gain==250 && c.p().trail==700 && c.p().view.emphasis==3);
+        c.stop();
+        assert(c.sample().level==both.level);
+        c.demo=0;
+        c.p()=before;
+        c.layout();
+    }
     c.p().destination=2; c.layout();
     follows(Screen,Screen2); follows(Screen2,Style);
     c.p().destination=0; c.layout();

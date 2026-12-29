@@ -19,7 +19,7 @@ constexpr UINT ShowMain = WM_APP + 26;
 constexpr UINT GameForeground = WM_APP + 27;
 constexpr UINT Timer = 1;
 const vector<wstring> styles{L"Center arcs",L"Screen edges",L"Mini radar"};
-const vector<wstring> modes{L"Balanced",L"Quiet",L"Continuous"};
+const vector<wstring> modes{L"Balanced",L"Quiet",L"Continuous",L"Clear side"};
 const vector<wstring> destinations{L"Overlay",L"Separate window",L"Both"};
 const vector<wstring> coverages{L"Left and right",L"Speaker map",L"Activity only"};
 const vector<wstring> themes{L"Default",L"Graphite",L"Nord",L"Midnight",L"Ocean",L"Forest",L"Mocha",L"Plum",L"Rosé",L"Solar"};
@@ -283,10 +283,25 @@ public:
         }
         displaysForRun(); timer(); tick(); tray(NIM_MODIFY);
     }
+    void setResponse(int mode) {
+        if (mode<0 || mode>=int(modes.size()) || p().mode==mode) return;
+        p().mode=mode;
+        capture.setMode(mode);
+        envelope={};
+        if (live) {
+            // Clear old cues immediately, preserving the stream and its status.
+            frame.level=frame.accent={};
+            frame.side={};
+            const auto v=opts();
+            overlay.update(frame,v,p().coverage);
+            companion.update(frame,v);
+        }
+    }
     Frame sample() {
         if (live) return frame;
         const uint64_t ms=playing?GetTickCount64()-demoStart:demoPause;
         auto f=example(ms,demo);
+        applyClearSidePreview(f,p());
         for (auto& v : f.level) v=std::min(1.f,v*p().gain/100.f);
         return f;
     }
@@ -506,6 +521,7 @@ void Controller::layout() {
     describe(SourcePick,p().application?L"App-only capture includes the selected app and its child processes.":
         L"All applications playing on this output can trigger the radar, including chat.");
     describe(Coverage,L"Only a multichannel output can show separate directions in front or behind. Stereo shows left and right.");
+    describe(Mode,L"Clear side shows only the stronger left or right cue. Both stay dark when levels are close or very quiet. Mono, Activity only and multichannel speaker maps stay unchanged.");
     describe(Check,L"Opens an optional speaker test. No sound plays until you choose Play test sounds.");
     describe(ControlStatus,L"Switch between constant overlay status and a brief message on connection changes.");
     describe(DemoOut,live?L"Choose audio source and coverage.":previewOut?L"Close the demo on your display.":
@@ -527,7 +543,16 @@ void Controller::paint(HDC dc) {
     DrawIconEx(dc,px(21),px(32),icon,px(31),px(31),0,nullptr,DI_NORMAL);
     text(dc,L"TruongRadar",box(60,28,126,38),pal.ink,17,600);
     text(dc,titles[page],box(left,21,content-200,39),pal.ink,27,600);
-    text(dc,desc[page],box(left,61,content,26),pal.dim,14);
+    const wchar_t* subtitle=desc[page];
+    if (page==0 && p().mode==3) {
+        if (p().coverage==2 || (live && frame.running && !mappable(frame)))
+            subtitle=L"Clear side filters left and right cues. Activity only stays unchanged.";
+        else if (p().coverage==1 && (!live || !frame.running || frame.channels>2))
+            subtitle=L"Clear side filters left and right cues. Multichannel speaker maps stay unchanged.";
+        else
+            subtitle=L"Only the clearer side lights up. Both stay dark when levels are close or very quiet.";
+    }
+    text(dc,subtitle,box(left,61,content,26),pal.dim,14);
     panel(dc,box(14,btm-144,161,92),pal.panel,pal.stroke);
     const bool active=live&&frame.running&&!suspended;
     panel(dc,box(28,btm-125,9,9),active?pal.accent:pal.dim,pal.rail,5);
@@ -595,7 +620,7 @@ void Controller::paint(HDC dc) {
             text(dc,L"Start radar reuses your saved app when one session matches. Otherwise, choose it again.",box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
         } else text(dc,L"Use a unique name up to 40 characters long.",box(left,272,content,34),pal.dim);
     } else {
-        text(dc,L"TruongRadar  ·  0.3.0-rc.1",box(left,439,content-205,34),pal.ink,18,600);
+        text(dc,L"TruongRadar  ·  0.3.0-rc.2",box(left,439,content-205,34),pal.ink,18,600);
         const wchar_t* info=config.readOnly?
             L"Could not read settings.json. Your original file is untouched. To start fresh, quit the app, rename the file in the settings folder and reopen TruongRadar.":
             saveFailed?L"Could not save changes. Make sure the settings folder is writable and has free space.":
@@ -724,7 +749,7 @@ void Controller::command(int id, bool shortcut) {
         }
         break;
     }
-    case Mode: choice(p().mode,modes); capture.setMode(p().mode); break;
+    case Mode: setResponse(menu(id,modes,p().mode)); break;
     case Style: choice(v.style,styles); break;
     case Radius: numeric(v.radius,{48,64,80,100,120,150,180,220,260,300},L" px"); break;
     case Width: numeric(v.thickness,{2,3,4,5,6,7,8,10,12,16,20,24,30},L" px"); break;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "side.h"
 #include <windows.h>
 #include <array>
 #include <string>
@@ -15,6 +16,7 @@ struct Frame {
     bool failed = false;
     // Preserve stream boundaries even when the UI misses the transition frame.
     ULONGLONG streamId{}, discontinuities{};
+    SideCue side{};
 };
 struct Options {
     int style = 0;

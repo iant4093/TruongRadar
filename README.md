@@ -67,11 +67,14 @@ On x64, run the installer for your Windows account. On either architecture, extr
 | Goal | Setting |
 | --- | --- |
 | Keep a steady sound visible while highlighting a new one | Use **Balanced** under **Response**. |
+| Both sides light up almost constantly | Choose **Radar → Response → Clear side**. With left and right cues, only the side with a clear lead lights up. Close matches and very quiet sounds keep both sides dark. |
 | Reduce the effect of background noise | Try **Quiet**. For a direct view of the ongoing levels, use **Continuous**. |
 | Make one side easier to notice | Choose **Appearance → Emphasis → Stronger left** or **Stronger right**. This only changes the visual outline. |
 | Tell which side stands out when both are active | Choose **Appearance → Emphasis → Stronger cue**. A brighter outline appears as the gap between the displayed levels grows. Equal or nearly equal sides get no extra outline. |
 | Keep brief sounds visible longer | Increase **Persistence**. Lower it if cues seem to linger. |
 | Move between pages using the keyboard | Press **Ctrl + 1** through **Ctrl + 5**. Use **Tab** to move between controls and **Enter** to select. |
+
+**Clear side** compares the two sides before sensitivity and persistence. A lead of 4 dB starts a cue, and 3 dB keeps it lit. Sounds below −54 dBFS are ignored. Switching sides clears the old cue immediately. A brief hit can appear for one refresh and fade for up to 60 ms in silence. The filter can hide a quieter second sound. Choose **Balanced** to see both. Mono, **Activity only** and discrete multichannel speaker maps keep their usual behavior.
 
 ## Troubleshooting
 
@@ -113,7 +116,7 @@ pwsh -File ./tests/install.ps1
 
 On an ARM64 PC, add `-Arch arm64` to each command and use the Visual Studio ARM64 tools. Packaging writes the portable ZIP and checksums to `dist/`. The x64 build also verifies a pinned Inno Setup download and builds an installer. The installer test uses an isolated folder to check startup, repair and removal.
 
-On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v0.2.3 download and check that user files survive removal.
+On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v0.3.0-rc.1 download and check that user files survive removal.
 
 ### Measure performance
 
@@ -125,7 +128,7 @@ After a test or benchmark build, you can repeat a specific case. This example ru
 ./build/x64/benchmark/performance.exe 20 60 1 1 2 -1 0 8 1080
 ```
 
-Arguments in order are duration in seconds, refresh rate (30 or 60), timing (0 for replay or 1 for paced), preview (0 or 1), destination (0 overlay, 1 window, 2 both), style (0 arcs, 1 edges, 2 mini), response (0 Balanced, 1 Quiet, 2 Continuous), channel count (1, 2, 6 or 8) and overlay height in pixels. Use -1 to sweep destinations, styles or responses, and 0 for all channel counts.
+Arguments in order are duration in seconds, refresh rate (30 or 60), timing (0 for replay or 1 for paced), preview (0 or 1), destination (0 overlay, 1 window, 2 both), style (0 arcs, 1 edges, 2 mini), response (0 Balanced, 1 Quiet, 2 Continuous, 3 Clear side), channel count (1, 2, 6 or 8) and overlay height in pixels. Use -1 to sweep destinations, styles or responses, and 0 for all channel counts.
 
 For a heavier workload, add a final `1` after the height. This selects a 300 px radius, 30 px thickness, **Stronger cue** emphasis and an always-visible status indicator. The default is `0` for standard sizing.
 
