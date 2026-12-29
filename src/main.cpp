@@ -301,7 +301,9 @@ public:
         if (live) return frame;
         const uint64_t ms=playing?GetTickCount64()-demoStart:demoPause;
         auto f=example(ms,demo);
-        applyClearSidePreview(f,p());
+        // Each demo frame is a single instant, so its sides are comparable.
+        if (p().mode==3) f.side=clearSide(f.level,f.accent);
+        applyProfileCoverage(f,p());
         for (auto& v : f.level) v=std::min(1.f,v*p().gain/100.f);
         return f;
     }

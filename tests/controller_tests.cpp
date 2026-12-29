@@ -102,6 +102,36 @@ static void exercise(Controller& c) {
     click(Radar);
     follows(DemoOut,SourcePick); follows(SourcePick,Destination);
     {
+        const Profile before=c.p();
+        c.p().application=false;
+        c.demo=2;
+        constexpr int mapped[]{0,1,2,3,4,6,7};
+        constexpr int lateral[]{7,8,3,3,3,7,7};
+        for (int coverage : {0,1,2}) {
+            c.p().coverage=coverage;
+            for (size_t i=0; i<std::size(mapped); ++i) {
+                c.demoPause=720*i;
+                const auto f=c.sample();
+                const int expected=coverage==1?mapped[i]:coverage==0?lateral[i]:8;
+                for (int j=0; j<9; ++j) assert((f.level[j]>0)==(j==expected));
+            }
+        }
+        c.demo=0; c.demoPause=0;
+        c.p().mode=3;
+        c.p().coverage=2;
+        c.p().gain=50;
+        const auto mixed=example(0,0);
+        const auto neutral=c.sample();
+        assert(neutral.level[8]==mixed.level[0]*.5f && neutral.accent[8]==mixed.accent[0]);
+        for (int i=0; i<8; ++i) assert(!neutral.level[i] && !neutral.accent[i]);
+        c.p().coverage=1;
+        Frame mono=example(0,1);
+        mono.channels=1; mono.mask=4;
+        applyProfileCoverage(mono,c.p());
+        assert(mono.level[8]==.83f && !mono.level[7]);
+        c.p()=before;
+    }
+    {
         // A frozen overlapping stereo demo must reflect the selected
         // response without altering gain, persistence or visual emphasis.
         const Profile before=c.p();

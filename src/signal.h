@@ -53,9 +53,13 @@ inline void showSide(Frame& f, SideCue side) {
     }
 }
 
-inline void applyClearSidePreview(Frame& f, const Profile& p) {
-    // A demo frame is a single instant, so it can be compared directly.
-    if (clearSideEnabled(f,p)) showSide(f,clearSide(f.level,f.accent));
+// Both the silent demo and live capture use the selected directions before
+// sensitivity is applied. Only live frames carry a timed history of peaks.
+inline bool applyProfileCoverage(Frame& f, const Profile& p) {
+    const bool filtered=clearSideEnabled(f,p);
+    if (filtered) showSide(f,f.side);
+    else applyCoverage(f,p.coverage);
+    return filtered;
 }
 
 struct Envelope {
@@ -68,9 +72,7 @@ struct Envelope {
             f.level = f.accent = {};
             return f;
         }
-        const bool filtered=clearSideEnabled(f,p);
-        if (filtered) showSide(f,f.side);
-        else applyCoverage(f, p.coverage);
+        const bool filtered=applyProfileCoverage(f,p);
         // A fresh cue replaces the old direction immediately. An audible
         // tie goes dark. Only silence or a missing hop gets a short fade.
         const bool same = sameStream(last, f) && f.discontinuities == last.discontinuities &&
