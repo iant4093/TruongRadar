@@ -1,0 +1,203 @@
+// Opt-in Windows benchmark. No audio devices, capture, recording or input.
+// Exercise the production analyzer, trail, layered windows and native panels.
+#include "visual.h"
+#include "cadence.h"
+#include "analysis.h"
+#include "signal.h"
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <vector>
+#include <roapi.h>
+
+namespace {
+using namespace radar;
+using Clock = std::chrono::steady_clock;
+constexpr int sampleRate=48000;
+const DWORD cpus=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+void require(bool ok) {
+    if (!ok) {
+        std::fprintf(stderr,"Benchmark failed (Windows error %lu)\n",GetLastError());
+        std::exit(1);
+    }
+}
+double cpuTime() {
+    FILETIME created{},ended{},kernel{},user{};
+    require(GetProcessTimes(GetCurrentProcess(),&created,&ended,&kernel,&user)!=FALSE);
+    auto ticks=[](FILETIME value){return (ULONGLONG(value.dwHighDateTime)<<32)|value.dwLowDateTime;};
+    return (ticks(kernel)+ticks(user))/10000.;
+}
+ULONGLONG cycles() {
+    ULONGLONG total{};
+    require(QueryProcessCycleTime(GetCurrentProcess(),&total)!=FALSE);
+    return total;
+}
+double milliseconds(Clock::duration d) {
+    return std::chrono::duration<double,std::milli>(d).count();
+}
+void pump() {
+    MSG m{};
+    while (PeekMessageW(&m,nullptr,0,0,PM_REMOVE)) DispatchMessageW(&m);
+}
+void checkBounds() {
+    EnumThreadWindows(GetCurrentThreadId(),[](HWND h,LPARAM)->BOOL {
+        require(!IsWindowVisible(h)||!MonitorFromWindow(h,MONITOR_DEFAULTTONULL));
+        return TRUE;
+    },0);
+}
+void wait(Cadence& cadence) {
+    const HANDLE timer=cadence.handle();
+    for (;;) {
+        const auto wake=MsgWaitForMultipleObjectsEx(1,&timer,3000,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if (wake==WAIT_OBJECT_0) break;
+        require(wake==WAIT_OBJECT_0+1);
+        pump();
+    }
+    cadence.advance();
+    require(cadence.handle()!=nullptr);
+}
+// Continuously varying signals, including bass and overlapping transients.
+// Synthesis is outside the measured interval. Every PCM sample is analyzed.
+std::vector<float> input(int channels) {
+    std::vector<float> data(sampleRate*channels);
+    for (int i=0;i<sampleRate;++i) {
+        for (int j=0;j<channels;++j) {
+            const double phase=(i*(j+2)%sampleRate)/double(sampleRate);
+            const double freq=channels>2 && j==3?70.:330.+270*j;
+            data[i*channels+j]=static_cast<float>(std::sin(i*freq*6.283185307/sampleRate)
+                *std::pow(10.,-2.65*phase));
+        }
+    }
+    return data;
+}
+struct Workload {
+    const int channels;
+    const int samples;
+    const DWORD mask;
+    const std::vector<float> pcm;
+    Profile p;
+    Envelope envelope;
+    audio::Analyzer analyzer;
+    Visual overlay,window;
+    Visual preview;
+    HWND host{};
+    const RECT panel{0,0,420,392};
+    int offset{};
+    const RECT area;
+    Workload(int count,int hz,int style,int dest,int mode,bool showPreview,RECT bounds)
+        :channels(count), samples(sampleRate/hz),mask(count==1?4:count==2?3:count==6?0x60f:0x63f),pcm(input(count)),
+         analyzer(sampleRate,channels,mask),area(bounds) {
+        p.mode=mode; p.coverage=1; p.destination=dest; p.view.style=style;
+        if (dest!=1) {
+            overlay.show(nullptr,area,false,p.view);
+            require(overlay.visible());
+        }
+        if (dest!=0) {
+            window.show(nullptr,area,true,p.view);
+            require(window.visible());
+        }
+        if (showPreview) {
+            host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"",
+                WS_POPUP|WS_CLIPCHILDREN,area.left,0,panel.right,panel.bottom,
+                nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+            require(host!=nullptr);
+            ShowWindow(host,SW_SHOWNOACTIVATE);
+            preview.showPreview(host,panel,p.view);
+            require(preview.visible());
+        }
+        pump();
+        checkBounds();
+    }
+    ~Workload() {
+        preview.hide();
+        if (host) DestroyWindow(host);
+    }
+    void submit(uint64_t now) {
+        const float* in=pcm.data()+offset*channels;
+        audio::Cues current,peaks;
+        require(analyzer.consume(reinterpret_cast<const unsigned char*>(in),samples,
+            audio::Encoding::F32,sizeof(float),p.mode,current,peaks));
+        offset=(offset+samples)%sampleRate;
+        Frame frame;
+        frame.running=true; frame.status=L"Live"; frame.channels=channels; frame.mask=mask;
+        frame.level=peaks.level;
+        frame.accent=peaks.accent;
+        frame=envelope.update(std::move(frame),p,now);
+        overlay.update(frame,p.view,p.coverage);
+        window.update(frame,p.view);
+        if (host) {
+            preview.update(frame,p.view);
+        }
+        pump();
+    }
+};
+void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,bool preview,RECT area) {
+    Workload work(channels,hz,style,dest,mode,preview,area);
+    int frame=0;
+    auto draw=[&]{work.submit(++frame*1000ull/hz);};
+    for (int i=0;i<45;++i) draw();
+    checkBounds();
+    const int count=seconds*hz;
+    std::vector<double> wall(count),gap(count);
+    Cadence cadence;
+    if (paced) require(cadence.start(hz));
+    auto previous=Clock::now();
+    auto cpu=cpuTime();
+    auto workCycles=cycles();
+    const auto start=Clock::now();
+    int late=0;
+    for (int i=0;i<count;++i) {
+        if (paced) wait(cadence);
+        const auto begin=Clock::now();
+        gap[i]=milliseconds(begin-previous);
+        previous=begin;
+        draw();
+        wall[i]=milliseconds(Clock::now()-begin);
+        if (wall[i]>1000./hz) ++late;
+    }
+    const double elapsed=milliseconds(Clock::now()-start);
+    workCycles=cycles()-workCycles;
+    cpu=cpuTime()-cpu;
+    checkBounds();
+    std::sort(wall.begin(),wall.end());
+    std::sort(gap.begin(),gap.end());
+    const double active=paced?elapsed:count*1000./hz;
+    // Unpaced replay reports CPU per frame projected to the target rate.
+    // Paced runs use the measured wall interval, including waits.
+    std::printf("%s,%d,%d,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%d\n",
+        paced?"paced":"replay",hz,channels,dest,style,mode,preview?1:0,
+        cpu*100./(active*cpus),workCycles/1.e6/count,wall[count/2],wall[count*95/100],
+        gap[count*95/100],1000.*count/elapsed,late);
+    std::fflush(stdout);
+}
+}
+
+int wmain(int argc,wchar_t** argv) {
+    require(SUCCEEDED(RoInitialize(RO_INIT_SINGLETHREADED)));
+    const auto dir=std::filesystem::temp_directory_path()/
+        (L"TruongRadar-perf-"+std::to_wstring(GetCurrentProcessId()));
+    require(std::filesystem::create_directory(dir));
+    require(SetEnvironmentVariableW(L"TRUONGRADAR_TEST_DIR",dir.c_str())!=FALSE);
+    auto arg=[&](int i,int def){return i<argc?_wtoi(argv[i]):def;};
+    const int seconds=arg(1,10), hz=arg(2,60);
+    const bool paced=arg(3,0)!=0, preview=arg(4,1)!=0;
+    const int destination=arg(5,-1), style=arg(6,-1), mode=arg(7,-1), channels=arg(8,0);
+    require(seconds>=1 && seconds<=300 && (hz==30||hz==60));
+    require(destination>=-1 && destination<3 && style>=-1 && style<3 && mode>=-1 && mode<3);
+    require(channels==0||channels==1||channels==2||channels==6||channels==8);
+    const int height=arg(9,1080);
+    require(height>=720 && height<=4320);
+    const LONG left=GetSystemMetrics(SM_XVIRTUALSCREEN)+GetSystemMetrics(SM_CXVIRTUALSCREEN)+512;
+    RECT area{left,0,left+height*16/9,height};
+    require(!MonitorFromRect(&area,MONITOR_DEFAULTTONULL));
+    std::puts("timing,hz,channels,destination,style,response,preview,cpu_pct,mcycles_per_frame,median_ms,p95_ms,p95_gap_ms,hz_observed,submit_over_budget");
+    for (int count : {1,2,6,8}) if (!channels||count==channels)
+        for (int d : {0,1,2}) if (destination<0||d==destination)
+            for (int s : {0,1,2}) if (style<0||s==style)
+                for (int m : {0,1,2}) if (mode<0||m==mode)
+                    run(paced,hz,seconds,s,d,m,count,preview,area);
+    std::filesystem::remove(dir/L"companion.bin");
+    std::filesystem::remove(dir);
+    RoUninitialize();
+    return 0;
+}

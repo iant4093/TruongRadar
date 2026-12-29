@@ -420,22 +420,9 @@ struct Capture::State {
                 }
                 const int preset = mode.load(std::memory_order_relaxed);
                 audio::Cues peaks;
-                bool measured = false;
-                float samples[32]{};
-                if (!stale) {
-                    for (UINT32 frame = 0; frame < frames; ++frame) {
-                        if (data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
-                            for (unsigned c = 0; c < format.channels; ++c) {
-                                samples[c] = audio::readSample(data, format.type);
-                                data += format.stride;
-                            }
-                        }
-                        if (analyzer.push(samples, preset, current)) {
-                            peaks.include(current);
-                            measured = true;
-                        }
-                    }
-                }
+                const bool measured = !stale && analyzer.consume(
+                    flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : data,
+                    frames, format.type, format.stride, preset, current, peaks);
                 hr = capture->ReleaseBuffer(frames);
                 if (FAILED(hr)) break;
                 if (measured) publish(current, peaks);

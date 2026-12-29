@@ -17,13 +17,13 @@ on:
       version:
         description: Release tag matching the Windows app version
         type: string
-        default: v0.2.1
+        default: v0.2.2
       prerelease:
         description: Mark as a preview for testing
         type: boolean
         default: true
       test_upgrade:
-        description: Also test an isolated x64 upgrade from the published v0.2.0 installer
+        description: Also test an isolated x64 upgrade from the published v0.2.1 installer
         type: boolean
         default: false
 

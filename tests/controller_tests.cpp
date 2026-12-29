@@ -31,11 +31,48 @@ static void exercise(Controller& c) {
         assert(button);
         SendMessageW(button, BM_CLICK, 0, 0);
     };
+    // Menu and sizing loops run without the normal message pump. Timers
+    // should hand off cleanly without starting a real audio client here.
+    c.live=true;
+    c.timer();
+    assert(c.cadence.handle() && !KillTimer(h,Timer));
+    SendMessageW(h,WM_ENTERMENULOOP,1,0);
+    assert(!c.cadence.handle() && KillTimer(h,Timer));
+    SendMessageW(h,WM_EXITMENULOOP,1,0);
+    assert(c.cadence.handle());
+    SendMessageW(h,WM_ENTERSIZEMOVE,0,0);
+    assert(!c.cadence.handle() && KillTimer(h,Timer));
+    SendMessageW(h,WM_EXITSIZEMOVE,0,0);
+    assert(c.cadence.handle());
+    const LONG away=GetSystemMetrics(SM_XVIRTUALSCREEN)+GetSystemMetrics(SM_CXVIRTUALSCREEN)+200;
+    c.companion.show(h,{away,0,away+1280,720},true,c.opts());
+    HWND companion=c.companion.handle();
+    assert(companion);
+    SendMessageW(companion,WM_ENTERSIZEMOVE,0,0);
+    assert(c.companionModal && !c.cadence.handle() && KillTimer(h,Timer));
+    SendMessageW(companion,WM_EXITSIZEMOVE,0,0);
+    assert(c.cadence.handle());
+    SendMessageW(companion,WM_ENTERMENULOOP,1,0);
+    assert(!c.cadence.handle() && KillTimer(h,Timer));
+    c.companion.hide();
+    assert(!c.companionModal && c.cadence.handle());
+    c.suspended=true; c.timer();
+    assert(!c.cadence.handle() && KillTimer(h,Timer));
+    c.stop();
+    assert(!c.cadence.handle() && !KillTimer(h,Timer));
     for (int width : {810, 1024, 1550}) {
         SetWindowPos(h, nullptr, 0, 0, width, width*2/3, SWP_NOZORDER|SWP_NOACTIVATE);
         for (int page = 0; page < 5; ++page) {
             click(Radar+page);
             assert(c.page == page);
+            if (page<2) {
+                HWND pane=c.previewPanel.handle();
+                assert(pane && GetParent(pane)==h && !(GetWindowLongPtrW(pane,GWL_STYLE)&WS_TABSTOP));
+                RECT paneRect{};
+                GetWindowRect(pane,&paneRect);
+                MapWindowPoints(nullptr,h,reinterpret_cast<POINT*>(&paneRect),2);
+                assert(EqualRect(&paneRect,&c.preview));
+            } else assert(!c.previewPanel.handle());
             checkButtons(c);
         }
         c.config.readOnly=true;

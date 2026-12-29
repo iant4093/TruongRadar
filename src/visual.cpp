@@ -218,7 +218,7 @@ Cue cue(const Frame& frame, int channel, const Layout& box, const Options& o) {
             fill, glow, ink(0x04080a, fill.a), ink(0xffffff, fill.a * .84f), o.contrast, emphasize};
 }
 
-void paintRing(Canvas& cv, Point c, float r, const Cue& q) {
+void paintRing(auto& cv, Point c, float r, const Cue& q) {
     cv.ring(c, r, q.glow, q.width + q.outline * 6);
     if (q.contrast)
         cv.ring(c, r, q.keyline, q.width + 2 * q.outline);
@@ -258,7 +258,7 @@ void paintArc(Canvas& cv, const Layout& box, float angle, float half, const Cue&
     cv.target->FillGeometry(shape.Get(), cv.brush.Get());
 }
 
-void paintEdge(Canvas& cv, const Layout& box, int index, const Cue& q) {
+void paintEdge(auto& cv, const Layout& box, int index, const Cue& q) {
     const auto [w, h, scale, center, radius, weight, inset, high] = box;
     const float length = std::min(w, h) * (.046f + .165f * q.level);
     const float x = index == 0 || index >= 6 ? inset : w - inset;
@@ -288,14 +288,14 @@ bool active(const Frame& frame) {
     return frame.running && !frame.failed && std::any_of(frame.level.begin(), frame.level.end(),
         [](float value) { return unit(value) > threshold; });
 }
-void scene(Canvas& cv, const Layout& box, const Frame& frame, const Options& o, View view) {
-    const bool overlay = view == View::Overlay;
-    const auto background = box.highContrast ? tint(GetSysColor(COLOR_WINDOW)) : ink(0x101214);
-    cv.target->Clear(overlay ? ink(0, 0.f) : background);
-    if (!overlay) reference(cv, box, o.style);
+struct OverlayCanvas;
+void paintArc(OverlayCanvas&, const Layout&, float, float, const Cue&);
+
+void paintCues(auto& cv, const Layout& box, const Frame& frame, const Options& o,
+               unsigned sectors = 0x1ffu) {
     if (frame.running && !frame.failed && o.opacity > 0) {
         for (int i = 0; i < 9; ++i) {
-            if (unit(frame.level[i]) <= threshold) continue;
+            if (!(sectors & (1u << i)) || unit(frame.level[i]) <= threshold) continue;
             const Cue q = cue(frame, i, box, o);
             if (i == 8) {
                 // Mono and unpositioned energy use a complete inner halo.
@@ -309,6 +309,19 @@ void scene(Canvas& cv, const Layout& box, const Frame& frame, const Options& o, 
             }
         }
     }
+}
+
+void scene(Canvas& cv, const Layout& box, const Frame& frame, const Options& o, View view,
+           ID2D1Bitmap* backdrop=nullptr) {
+    const bool overlay = view == View::Overlay;
+    const auto background = box.highContrast ? tint(GetSysColor(COLOR_WINDOW)) : ink(0x101214);
+    if (backdrop) {
+        cv.target->DrawBitmap(backdrop, nullptr, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    } else {
+        cv.target->Clear(overlay ? ink(0, 0.f) : background);
+        if (!overlay) reference(cv, box, o.style);
+    }
+    paintCues(cv, box, frame, o);
     if (view == View::Companion) {
         const float size = std::clamp(14.f * box.scale, 11.f, 36.f);
         // In edge mode keep the label below the maximum neutral ring. The
@@ -422,12 +435,162 @@ void remember(RECT bounds, UINT dpi) {
     } catch (...) { /* Display teardown must still complete. */ }
 }
 
+// Write into the layered window's existing premultiplied DIB to avoid
+// Direct2D software path construction and DC copies on each submission.
+// All three views share cue selection, placement, widths and palette.
+struct OverlayCanvas {
+    DWORD* pixels;
+    int w, h;
+    Point origin;
+
+    static DWORD pack(Color c, float coverage = 1.f) {
+        const float a = c.a * coverage * 255.f;
+        return (DWORD(a + .5f) << 24) | (DWORD(c.r * a + .5f) << 16) |
+               (DWORD(c.g * a + .5f) << 8) | DWORD(c.b * a + .5f);
+    }
+    static void span(DWORD* dst, int n, DWORD src) {
+        if (n <= 0 || !src) return;
+        const DWORD inv = 255 - (src >> 24);
+        if (!inv) { std::fill_n(dst, n, src); return; }
+        // Porter-Duff source-over. Scale two lanes together, rounding the
+        // product to the nearest byte in each lane before adding the source.
+        constexpr DWORD mask = 0x00ff00ff;
+        const auto scale = [inv](DWORD v) {
+            const DWORD m = (v & mask) * inv + 0x00800080;
+            return ((m + ((m >> 8) & mask)) >> 8) & mask;
+        };
+        for (int i = 0; i < n; ++i) {
+            const DWORD d = dst[i];
+            dst[i] = src + scale(d) + (scale(d >> 8) << 8);
+        }
+    }
+
+    void line(Point a, Point b, Color color, float width, bool) const {
+        if (color.a <= 0) return;
+        // Integer coordinates represent pixel centers in this calculation.
+        const float x0 = std::min(a.x, b.x) - origin.x - .5f;
+        const float x1 = std::max(a.x, b.x) - origin.x - .5f;
+        const float y0 = std::min(a.y, b.y) - origin.y - .5f;
+        const float y1 = std::max(a.y, b.y) - origin.y - .5f;
+        const float outer = .5f * (width + 1);
+        const float inner = std::max(0.f, outer - 1);
+        const int first = std::max(0, int(std::ceil(y0 - outer)));
+        const int last = std::min(h - 1, int(std::floor(y1 + outer)));
+        for (int y = first; y <= last; ++y) {
+            const float dy = std::max(0.f, std::max(y0 - y, y - y1));
+            const float dx = std::sqrt(std::max(0.f, outer * outer - dy * dy));
+            const int l = std::max(0, int(std::ceil(x0 - dx)));
+            const int r = std::min(w, int(std::floor(x1 + dx)) + 1);
+            if (l >= r) continue;
+            DWORD* row = pixels + y * w;
+            const float full = std::sqrt(std::max(0.f, inner * inner - dy * dy));
+            const int begin = std::clamp(int(std::ceil(x0 - full)), l, r);
+            const int end = std::clamp(int(std::floor(x1 + full)) + 1, begin, r);
+            auto tip = [&](int x) {
+                const float d = std::max(0.f, std::max(x0 - x, x - x1));
+                span(row + x, 1, pack(color, unit(outer - std::sqrt(d * d + dy * dy))));
+            };
+            for (int x = l; x < begin; ++x) tip(x);
+            span(row + begin, end - begin, pack(color, unit(outer - dy)));
+            for (int x = end; x < r; ++x) tip(x);
+        }
+    }
+
+    void ring(Point c, float radius, Color color, float width) const {
+        if (color.a <= 0) return;
+        const float outer = .5f * (width + 1);
+        const float cx = c.x - origin.x - .5f;
+        const float cy = c.y - origin.y - .5f;
+        const float maxD = radius + outer;
+        const float minD = std::max(0.f, radius - outer);
+        const int first = std::max(0, int(std::ceil(cy - maxD)));
+        const int last = std::min(h - 1, int(std::floor(cy + maxD)));
+        for (int y = first; y <= last; ++y) {
+            const float dy = cy - y;
+            const float farX = std::sqrt(std::max(0.f, maxD * maxD - dy * dy));
+            const float nearX = std::sqrt(std::max(0.f, minD * minD - dy * dy));
+            auto band = [&](int begin, int end) {
+                for (int x = std::max(0, begin); x < std::min(w, end); ++x) {
+                    const float dx = cx - x;
+                    const float d = std::abs(std::sqrt(dx * dx + dy * dy) - radius);
+                    span(pixels + y * w + x, 1, pack(color, unit(outer - d)));
+                }
+            };
+            const int mid = int(std::ceil(cx));
+            band(int(std::ceil(cx - farX)), std::min(mid, int(std::floor(cx - nearX)) + 1));
+            band(std::max(mid, int(std::ceil(cx + nearX))), int(std::floor(cx + farX)) + 1);
+        }
+    }
+};
+
+void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, const Cue& q) {
+    const float cx = box.center.x - cv.origin.x - .5f;
+    const float cy = box.center.y - cv.origin.y - .5f;
+    const float radius = box.radius, width = q.width * .5f;
+    const float reach = 2.5f * q.outline + .5f;
+    const float pad = width + reach;
+    const float minD = std::max(0.f, radius - pad);
+    const float maxD = radius + pad;
+    // All axes are multiples of 45 degrees and the longest half-span is
+    // less than 45 degrees. Both ends and the midpoint bound the arc.
+    const float nx = std::sin(angle), ny = -std::cos(angle);
+    const float tx = std::cos(half), ty = std::sin(half);
+    const Point p{cx + nx * radius, cy + ny * radius};
+    const Point a = radial({cx, cy}, angle - half, radius);
+    const Point b = radial({cx, cy}, angle + half, radius);
+    const int l = std::max(0, int(std::ceil(std::min({a.x, p.x, b.x}) - pad)));
+    const int r = std::min(cv.w - 1, int(std::floor(std::max({a.x, p.x, b.x}) + pad)));
+    const int top = std::max(0, int(std::ceil(std::min({a.y, p.y, b.y}) - pad)));
+    const int bottom = std::min(cv.h - 1, int(std::floor(std::max({a.y, p.y, b.y}) + pad)));
+    const DWORD glow = cv.pack(q.glow), keyline = cv.pack(q.keyline);
+    const DWORD highlight = cv.pack(q.highlight), fill = cv.pack(q.fill);
+    const float taper = 3.28f * width / (radius * half);
+    for (int y = top; y <= bottom; ++y) {
+        const float dy = y - cy;
+        for (int x = l; x <= r; ++x) {
+            const float dx = x - cx, d2 = dx * dx + dy * dy;
+            if (d2 < minD * minD || d2 > maxD * maxD) continue;
+            // Fold the pixel about the sector axis. The signed distance to
+            // the radial end cap switches between the tip and tapered sides.
+            const float along = std::abs(dx * ny - dy * nx);
+            const float normal = dx * nx + dy * ny;
+            const float end = along * tx - normal * ty;
+            if (end >= reach || normal <= 0) continue;
+            float d = end;
+            if (end >= 0) {
+                const float off = std::abs(along * ty + normal * tx - radius) - width * .18f;
+                if (off > 0) d = end > taper * off ? std::sqrt(end * end + off * off)
+                    : (off + end * taper) / std::sqrt(1.f + taper * taper);
+            } else {
+                // As in the Direct2D path, width varies as 1 - .82 u^4.
+                // Convert radial displacement to normal distance using its slope.
+                const float u = std::atan(along / normal) / half;
+                const float slope = taper * u * u * u;
+                const float delta = width * (1.f - .82f * u * u * u * u);
+                const float side = std::abs(std::sqrt(d2) - radius) - delta;
+                d = std::max(end, side / std::sqrt(1.f + slope * slope));
+            }
+            DWORD* pixel = cv.pixels + y * cv.w + x;
+            auto over = [&](float alpha, DWORD full, Color c) {
+                if (alpha > 0) cv.span(pixel, 1, alpha >= 1 ? full : cv.pack(c, alpha));
+            };
+            // A one-pixel coverage ramp antialiases each independent stroke.
+            const float boundary = std::abs(d);
+            over(reach - boundary, glow, q.glow);
+            if (q.emphasize) over(1.75f * q.outline + .5f - boundary, highlight, q.highlight);
+            if (q.contrast) over(q.outline + .5f - boundary, keyline, q.keyline);
+            over(.5f - d, fill, q.fill);
+        }
+    }
+}
+
 // UpdateLayeredWindow copies an entire surface. A ring owns just its bounding
 // square. Edges use thin, non-overlapping strips and one small neutral region.
 struct Layer {
     HWND hwnd{};
     HDC dc{};
     HBITMAP bitmap{};
+    DWORD* bits{};
     HGDIOBJ previous{};
     SIZE size{};
     bool lit{};
@@ -439,6 +602,7 @@ struct Layer {
         dc = nullptr;
         previous = nullptr;
         bitmap = nullptr;
+        bits = nullptr;
         size = {};
     }
     void reset() {
@@ -466,14 +630,17 @@ struct Layer {
             release();
             return false;
         }
+        bits = static_cast<DWORD*>(pixels);
         size = next;
         return true;
     }
-    bool present(RECT screen, RECT region, const Layout& box, const Frame& frame, const Options& o) {
+    bool present(RECT screen, RECT region, const Layout& box, const Frame& frame, const Options& o,
+                 unsigned sectors) {
         if (!resize({region.right - region.left, region.bottom - region.top})) return false;
-        const RECT target{0, 0, size.cx, size.cy};
-        if (!drawDC(dc, target, box, frame, o, View::Overlay,
-                    static_cast<float>(region.left), static_cast<float>(region.top))) return false;
+        std::fill_n(bits, static_cast<size_t>(size.cx) * size.cy, 0u);
+        OverlayCanvas cv{bits, static_cast<int>(size.cx), static_cast<int>(size.cy),
+                         {static_cast<float>(region.left), static_cast<float>(region.top)}};
+        paintCues(cv, box, frame, o, sectors);
         return submit({screen.left + region.left, screen.top + region.top});
     }
     bool submit(POINT dest) {
@@ -579,9 +746,12 @@ struct Visual::Impl {
     Notice notice;
     int coverage{};
     ComPtr<ID2D1HwndRenderTarget> target;
+    ComPtr<ID2D1Bitmap> backdrop;
+    bool cacheAttempted{};
     RECT screen{}, normal{};
     UINT savedDpi{};
-    bool companion{}, retry{}, refreshPending{};
+    bool companion{}, preview{}, retry{}, refreshPending{};
+    bool menuOpen{}, moving{};
     Options opts;
     Frame frame;
 
@@ -594,7 +764,17 @@ struct Visual::Impl {
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
         const bool palette = msg == WM_SETTINGCHANGE || msg == WM_SYSCOLORCHANGE ||
             msg == WM_THEMECHANGED;
-        if (!self->companion) {
+        if (!self->companion && !self->preview) {
+            if (msg == WM_PRINTCLIENT && wp) {
+                for (const auto& surface : self->surfaces) {
+                    if (surface.hwnd == hwnd && surface.dc) {
+                        BitBlt(reinterpret_cast<HDC>(wp), 0, 0, surface.size.cx, surface.size.cy,
+                               surface.dc, 0, 0, SRCCOPY);
+                        break;
+                    }
+                }
+                return 0;
+            }
             // A layered window is never repainted by WM_PAINT. Refresh even
             // when the stream is silent or a stationary DEMO marker is all
             // that's visible. Defer until the DPI/position change completes.
@@ -628,19 +808,35 @@ struct Visual::Impl {
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         if (palette) {
+            self->discardBackdrop();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         switch (msg) {
+        case WM_ENTERMENULOOP: case WM_EXITMENULOOP:
+        case WM_ENTERSIZEMOVE: case WM_EXITSIZEMOVE:
+            if (self->companion && self->owner) {
+                if (msg==WM_ENTERMENULOOP || msg==WM_EXITMENULOOP)
+                    self->menuOpen=msg==WM_ENTERMENULOOP;
+                else self->moving=msg==WM_ENTERSIZEMOVE;
+                // The OS is about to run a nested loop for this top-level
+                // window. Keep the controller's audio pump alive during it.
+                SendMessageW(self->owner,Visual::modalMessage,self->menuOpen||self->moving,0);
+            }
+            break;
         case WM_CLOSE:
+            if (self->preview) return 0;
             ShowWindow(hwnd, SW_HIDE);
             if (self->owner) PostMessageW(self->owner, WM_APP + 7, 0, 0);
             return 0;
         case WM_GETMINMAXINFO: {
+            if (self->preview) break;
             const auto minimum = MulDiv(210, GetDpiForWindow(hwnd), 96);
             reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = {minimum, minimum};
             return 0;
         }
         case WM_DPICHANGED: {
+            self->discardBackdrop();
+            if (self->preview) break;
             const auto& r = *reinterpret_cast<RECT*>(lp);
             SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
@@ -648,13 +844,14 @@ struct Visual::Impl {
             return 0;
         }
         case WM_WINDOWPOSCHANGED:
-            if (!IsIconic(hwnd) && !IsZoomed(hwnd)) {
+            if (!self->preview && !IsIconic(hwnd) && !IsZoomed(hwnd)) {
                 GetWindowRect(hwnd, &self->normal);
                 self->savedDpi = GetDpiForWindow(hwnd);
             }
             break;
         case WM_SIZE:
             if (wp != SIZE_MINIMIZED) {
+                self->discardBackdrop();
                 if (self->target && FAILED(self->target->Resize(
                         D2D1::SizeU(LOWORD(lp), HIWORD(lp))))) self->target.Reset();
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -663,7 +860,7 @@ struct Visual::Impl {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd, &ps);
-            if (dc && !IsIconic(hwnd)) self->paintCompanion(hwnd, dc);
+            if (dc && !IsIconic(hwnd)) self->paintPanel(hwnd, dc);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -672,11 +869,33 @@ struct Visual::Impl {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    void paintCompanion(HWND hwnd, HDC dc) {
+    void discardBackdrop() {
+        backdrop.Reset();
+        cacheAttempted=false;
+    }
+
+    // Grid, guides and tick marks only depend on layout. Drawing them once
+    // removes up to 100+ line submissions on every animated frame.
+    void prepareBackdrop(const Layout& box) {
+        if (cacheAttempted) return;
+        cacheAttempted=true;
+        if (box.w*box.h>4194304.f) return; // bound the optional cache to 16 MiB
+        ComPtr<ID2D1BitmapRenderTarget> buffer;
+        if (FAILED(target->CreateCompatibleRenderTarget(&buffer))) return;
+        Canvas cv(buffer.Get());
+        if (!cv.brush) return;
+        buffer->BeginDraw();
+        buffer->Clear(box.highContrast?tint(GetSysColor(COLOR_WINDOW)):ink(0x101214));
+        reference(cv,box,opts.style);
+        if (SUCCEEDED(buffer->EndDraw())) buffer->GetBitmap(&backdrop);
+    }
+
+    void paintPanel(HWND hwnd, HDC dc) {
         RECT r{};
         if (!GetClientRect(hwnd, &r) || IsRectEmpty(&r)) return;
+        const auto view=preview?View::Preview:View::Companion;
         const auto box = layout(static_cast<float>(r.right), static_cast<float>(r.bottom),
-                                View::Companion, static_cast<float>(GetDpiForWindow(hwnd)), opts);
+                                view, static_cast<float>(GetDpiForWindow(hwnd)), opts);
         if (!target && graphics().factory) {
             auto props = D2D1::RenderTargetProperties();
             props.dpiX = props.dpiY = 96;
@@ -688,12 +907,15 @@ struct Visual::Impl {
         }
         Canvas cv(target.Get());
         if (cv.brush) {
+            prepareBackdrop(box);
             target->BeginDraw();
-            scene(cv, box, frame, opts, View::Companion);
+            scene(cv, box, frame, opts, view, backdrop.Get());
             if (SUCCEEDED(target->EndDraw())) return;
+            discardBackdrop();
             target.Reset();
         }
-        drawDC(dc, r, box, frame, opts, View::Companion);
+        if (!drawDC(dc, r, box, frame, opts, view))
+            FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
     }
 
     HWND create() {
@@ -707,9 +929,19 @@ struct Visual::Impl {
             return RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
         }();
         if (!ready) return nullptr;
+        if (preview) {
+            return CreateWindowExW(0,className,L"Sound preview",WS_CHILD|WS_VISIBLE,
+                screen.left,screen.top,screen.right-screen.left,screen.bottom-screen.top,
+                owner,nullptr,GetModuleHandleW(nullptr),this);
+        }
         // These are independent top-level windows. Minimizing the control panel
         // must not minimize the display or activate it over the game.
-        return CreateWindowExW(companion ? WS_EX_APPWINDOW : overlayFlags,
+#ifdef TRUONGRADAR_BENCHMARK
+        constexpr DWORD companionFlags=WS_EX_TOOLWINDOW;
+#else
+        constexpr DWORD companionFlags=WS_EX_APPWINDOW;
+#endif
+        return CreateWindowExW(companion ? companionFlags : overlayFlags,
             className, companion ? L"TruongRadar  \u00b7  Companion" : L"TruongRadar  \u00b7  Overlay",
             companion ? WS_OVERLAPPEDWINDOW : WS_POPUP, screen.left + 1, screen.top + 1,
             1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), this);
@@ -777,7 +1009,7 @@ struct Visual::Impl {
         refreshNotice();
     }
 
-    void drawOverlay(bool force) {
+    void drawOverlay(bool force, unsigned changed = 0x1ffu) {
         const LONG w = screen.right - screen.left, h = screen.bottom - screen.top;
         const auto box = layout(static_cast<float>(w), static_cast<float>(h), View::Overlay,
                                 static_cast<float>(GetDpiForWindow(window)), opts);
@@ -796,12 +1028,20 @@ struct Visual::Impl {
             {0, h - pad, w, h}, {0, pad, pad, h - pad}, {w - pad, pad, w, h - pad},
             square(box.radius * .6f)
         }};
-        const auto lit = [&](int i) { return frame.running && unit(frame.level[i]) > threshold; };
-        const std::array<bool, 5> needed{{
-            edges ? lit(0) || lit(1) || lit(2) : active(frame),
-            lit(4) || lit(5) || lit(6), lit(0) || lit(6) || lit(7),
-            lit(2) || lit(3) || lit(4), lit(8)
-        }};
+        // Only the two adjacent strips share a corner cue. A change in one
+        // side's level should not redraw or upload unrelated strips.
+        constexpr auto group = [](int a, int b, int c) {
+            return (1u << a) | (1u << b) | (1u << c);
+        };
+        constexpr std::array<unsigned, 5> groups{
+            group(0, 1, 2), group(4, 5, 6), group(0, 6, 7), group(2, 3, 4), 1u << 8
+        };
+        unsigned lit = 0;
+        if (frame.running && !frame.failed) {
+            for (unsigned i = 0; i < 9; ++i)
+                if (unit(frame.level[i]) > threshold) lit |= 1u << i;
+        }
+        GdiFlush(); // Finish any queued GDI reads before writing the DIBs directly.
         retry = false;
         for (size_t i = 0; i < surfaces.size(); ++i) {
             auto& s = surfaces[i];
@@ -809,15 +1049,18 @@ struct Visual::Impl {
                 if (s.hwnd) s.reset();
                 continue;
             }
-            if (i && !needed[i]) {
+            const unsigned mask = edges ? groups[i] : 0x1ffu;
+            if (!force && !(mask & changed)) continue;
+            const bool needed = (mask & lit) != 0;
+            if (i && !needed) {
                 if (s.lit) ShowWindow(s.hwnd, SW_HIDE);
                 s.lit = false;
                 continue;
             }
-            if (!force && !s.lit && !needed[i]) continue;
+            if (!force && !s.lit && !needed) continue;
             if (!s.hwnd) s.hwnd = create();
-            s.lit = needed[i];
-            if (!s.hwnd || !s.present(screen, regions[i], box, frame, opts)) {
+            s.lit = needed;
+            if (!s.hwnd || !s.present(screen, regions[i], box, frame, opts, mask)) {
                 if (s.hwnd) ShowWindow(s.hwnd, SW_HIDE);
                 retry = true;
             }
@@ -826,11 +1069,15 @@ struct Visual::Impl {
 
     void close() {
         notice.reset();
-        if (companion && window) {
-            remember(normal, savedDpi);
+        if (owner && (menuOpen || moving)) SendMessageW(owner,Visual::modalMessage,FALSE,0);
+        menuOpen=moving=false;
+        if ((companion || preview) && window) {
+            if (companion) remember(normal, savedDpi);
+            discardBackdrop();
             target.Reset();
             DestroyWindow(window);
         }
+        preview=companion=false;
         for (auto& s : surfaces) s.reset();
         owner = window = nullptr;
         normal = screen = {};
@@ -849,7 +1096,7 @@ void Visual::hide() { impl_->close(); }
 
 void Visual::captureLost() {
     auto& v = *impl_;
-    if (v.companion || !visible()) {
+    if (v.companion || v.preview || !visible()) {
         hide();
         return;
     }
@@ -871,7 +1118,7 @@ void Visual::show(HWND owner, RECT screenBounds, bool companion, const Options& 
         hide();
         return;
     }
-    if (v.window && v.companion == companion && EqualRect(&v.screen, &screenBounds)) {
+    if (v.window && !v.preview && v.companion == companion && EqualRect(&v.screen, &screenBounds)) {
         v.owner = owner;
         if (!IsWindowVisible(v.window)) ShowWindow(v.window, SW_SHOWNOACTIVATE);
         update(v.frame, opts, v.coverage);
@@ -885,7 +1132,11 @@ void Visual::show(HWND owner, RECT screenBounds, bool companion, const Options& 
     v.window = v.create();
     if (!v.window) return;
     if (companion) {
-        const auto r = restore(v.screen, GetDpiForWindow(v.window), opts.style == 2);
+        auto r = restore(v.screen, GetDpiForWindow(v.window), opts.style == 2);
+#ifdef TRUONGRADAR_BENCHMARK
+        // Use one panel size for every case, independent of previous layout.
+        r={v.screen.left,0,v.screen.left+480,480};
+#endif
         const BOOL dark = !contrastTheme();
         DwmSetWindowAttribute(v.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
         if (owner) {
@@ -901,11 +1152,28 @@ void Visual::show(HWND owner, RECT screenBounds, bool companion, const Options& 
     }
 }
 
+void Visual::showPreview(HWND owner, RECT bounds, const Options& opts) {
+    auto& v=*impl_;
+    if (!owner || IsRectEmpty(&bounds)) { hide(); return; }
+    if (!v.window || !v.preview || v.owner!=owner) {
+        hide();
+        v.owner=owner;
+        v.preview=true;
+        v.screen=bounds;
+        v.opts=opts;
+        v.window=v.create();
+    } else if (!EqualRect(&v.screen,&bounds)) {
+        v.screen=bounds;
+        SetWindowPos(v.window,nullptr,bounds.left,bounds.top,bounds.right-bounds.left,
+                     bounds.bottom-bounds.top,SWP_NOACTIVATE|SWP_NOZORDER);
+    }
+}
+
 void Visual::update(const Frame& frame, const Options& opts, int coverage) {
     auto& v = *impl_;
     if (!v.window) return;
     v.coverage = coverage;
-    if (!v.companion) {
+    if (!v.companion && !v.preview) {
         if (frame.failed) {
             captureLost();
             return;
@@ -917,12 +1185,23 @@ void Visual::update(const Frame& frame, const Options& opts, int coverage) {
         frame.channels == v.frame.channels &&
         (!frame.running || (frame.level == v.frame.level && frame.accent == v.frame.accent));
     if (!redraw && same && v.frame.status == frame.status && v.frame.mask == frame.mask) return;
+    unsigned changed = 0x1ffu;
+    if (!v.companion && !v.preview && !redraw && frame.running == v.frame.running &&
+        frame.channels == v.frame.channels && (opts.style == 1 || opts.reduced)) {
+        changed = 0;
+        for (unsigned i = 0; i < 9; ++i) {
+            if (frame.level[i] != v.frame.level[i] ||
+                (!opts.reduced && frame.accent[i] != v.frame.accent[i]))
+                changed |= 1u << i;
+        }
+    }
+    if (redraw && (v.companion||v.preview)) v.discardBackdrop();
     v.frame = frame;
     v.opts = opts;
-    if (v.companion) {
+    if (v.companion||v.preview) {
         if (!IsIconic(v.window)) InvalidateRect(v.window, nullptr, FALSE);
-    } else if (!same || redraw) {
-        v.drawOverlay(redraw);
+    } else if ((!same && changed) || redraw) {
+        v.drawOverlay(redraw, changed);
     }
 }
 } // namespace radar

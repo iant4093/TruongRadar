@@ -320,6 +320,108 @@ void statusTests(HWND owner, RECT area) {
     check(!noticeWindow(), "shutdown cancels transient immediately");
 }
 
+// Reassemble only our own offscreen layered windows into a transparent DIB.
+// Neither the desktop nor another process is a source of pixels.
+void overlayPixels(Image& image, RECT area) {
+    std::fill_n(image.data, width * height, 0u);
+    struct Output { HDC dc; RECT area; } out{image.dc, area};
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM p) -> BOOL {
+        wchar_t title[128]{};
+        GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+        if (!IsWindowVisible(hwnd) || std::wstring_view(title) != L"TruongRadar  ·  Overlay")
+            return TRUE;
+        const auto& dest = *reinterpret_cast<const Output*>(p);
+        RECT r{};
+        check(GetWindowRect(hwnd, &r) && r.left >= dest.area.left && r.right <= dest.area.right &&
+              r.top >= dest.area.top && r.bottom <= dest.area.bottom, "overlay stays inside target");
+        const auto saved = SaveDC(dest.dc);
+        SetViewportOrgEx(dest.dc, r.left - dest.area.left, r.top - dest.area.top, nullptr);
+        SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dest.dc), PRF_CLIENT);
+        RestoreDC(dest.dc, saved);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&out));
+    GdiFlush();
+}
+
+void overlayPixelTests(HWND owner, LONG left) {
+    const RECT area{left, 0, left + width, height};
+    check(!MonitorFromRect(&area, MONITOR_DEFAULTTONULL), "overlay test is offscreen");
+    Visual overlay;
+    Options opts;
+    opts.style = 1;
+    overlay.show(owner, area, false, opts);
+    Frame f;
+    f.channels = 8;
+    f.mask = 0x63f;
+    f.running = true;
+    f.accent.fill(.65f);
+    Image image;
+    auto draw = [&] {
+        overlay.update(f, opts, 1);
+        overlayPixels(image, area);
+    };
+    auto blank = [&] {
+        return std::all_of(image.data, image.data + width * height, [](DWORD p) { return !p; });
+    };
+    constexpr int dx[]{-1, 0, 1, 1, 1, 0, -1, -1, 0};
+    constexpr int dy[]{-1, -1, -1, 0, 1, 1, 1, 0, 0};
+    auto sign = [](double d) { return (d > 4) - (d < -4); };
+    for (int style : {0, 2, 1}) {
+        opts.style = style;
+        double cx{}, cy{};
+        for (int s = 8; s >= 0; --s) {
+            f.level = {};
+            f.level[s] = .9f;
+            draw();
+            double x{}, y{}, weight{};
+            for (int i = 0; i < width * height; ++i) {
+                const DWORD p = image.data[i], a = p >> 24;
+                check((p & 255) <= a && ((p >> 8) & 255) <= a && ((p >> 16) & 255) <= a,
+                      "layered overlay uses premultiplied BGRA");
+                weight += a;
+                x += a * (i % width);
+                y += a * (i / width);
+            }
+            check(weight > 0, "overlay cue visible");
+            if (s == 8) {
+                cx = x / weight;
+                cy = y / weight;
+            }
+            check(sign(x / weight - cx) == dx[s] && sign(y / weight - cy) == dy[s],
+                  "layered overlay direction");
+        }
+        opts.opacity = 0;
+        draw();
+        check(blank(), "zero opacity clears live overlay");
+        opts.opacity = 90;
+    }
+    f.level.fill(.7f);
+    opts.emphasis = 1;
+    opts.reduced = true;
+    draw();
+    const std::vector<DWORD> dense(image.data, image.data + width * height);
+    f.accent.fill(0);
+    draw();
+    check(std::equal(dense.begin(), dense.end(), image.data), "reduced motion ignores accent");
+    f.level[7] = .1f;
+    draw();
+    check(!std::equal(dense.begin(), dense.end(), image.data), "left strip reflects level changes");
+    for (int row = 0; row < height; ++row) {
+        const int end = (row + 1) * width;
+        check(std::equal(dense.begin() + end - width / 2, dense.begin() + end,
+                         image.data + end - width / 2), "unchanged right side stays intact");
+    }
+    f.level = {};
+    draw();
+    check(blank(), "silence clears every layered cue");
+    f.level[3] = .8f;
+    draw();
+    check(!blank(), "audio after silence restores cue");
+    f.failed = true;
+    draw();
+    check(blank(), "failed input clears all strips");
+}
+
 void windowTests() {
     HWND owner = CreateWindowExW(0, L"STATIC", L"Test owner", 0, 0, 0, 1, 1, HWND_MESSAGE,
                                  nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -328,6 +430,7 @@ void windowTests() {
     Options opts;
     const LONG left = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 40;
     const RECT virtualBounds{left, 0, left + 1920, 1080};
+    overlayPixelTests(owner, left);
     statusTests(owner, virtualBounds);
     Frame frame;
     frame.running = true;

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <DirectXPackedVector.h>
 
 namespace radar::audio {
 
@@ -90,6 +91,117 @@ class Analyzer {
     unsigned channels, hop, count = 0;
     float lowRate, highRate;
 
+    void add(Channel& c, float sample) noexcept {
+        c.low += (sample - c.low) * lowRate;
+        c.belowHigh += (sample - c.belowHigh) * highRate;
+        if (std::abs(c.low) < 1e-15f) c.low = 0.f;
+        if (std::abs(c.belowHigh) < 1e-15f) c.belowHigh = 0.f;
+        const float middle = c.belowHigh - c.low;
+        const float high = sample - c.belowHigh;
+        c.sums[0] += c.low * c.low;
+        c.sums[1] += middle * middle;
+        c.sums[2] += high * high;
+        c.sums[3] += sample * sample;
+    }
+
+    // Windows SDK DirectXMath uses SSE2 on x64 and NEON on ARM64. Load only
+    // the actual channels, even at an unaligned packet's final stereo frame.
+    template<Encoding Type, unsigned Width>
+    static DirectX::XMVECTOR load(const unsigned char* bytes) noexcept {
+        using namespace DirectX;
+        using namespace DirectX::PackedVector;
+        if constexpr (Type == Encoding::F32) {
+            XMVECTOR x;
+            if constexpr (Width == 4) {
+                std::memcpy(&x, bytes, sizeof x);
+            } else {
+                XMFLOAT2 pair;
+                std::memcpy(&pair, bytes, sizeof pair);
+                x = XMLoadFloat2(&pair);
+            }
+            // As in readSample, replace nonfinite values before clipping.
+            const auto finite = XMVectorLess(XMVectorAndInt(x, g_XMAbsMask), g_XMInfinity);
+            return XMVectorClamp(XMVectorAndInt(x, finite), g_XMNegativeOne, g_XMOne);
+        } else {
+            XMVECTOR x;
+            if constexpr (Width == 4) {
+                XMSHORT4 quad;
+                std::memcpy(&quad, bytes, sizeof quad);
+                x = XMLoadShort4(&quad);
+            } else {
+                XMSHORT2 pair;
+                std::memcpy(&pair, bytes, sizeof pair);
+                x = XMLoadShort2(&pair);
+            }
+            return XMVectorMultiply(x, XMVectorReplicate(1.f / 32768.f));
+        }
+    }
+
+    // Parallelize across speakers, never across time. Keep each filter and
+    // energy sum in its original sample order until the next 8 ms boundary.
+    template<Encoding Type, unsigned Width>
+    void accumulate(const unsigned char* data, unsigned frames, unsigned start) noexcept {
+        using namespace DirectX;
+        constexpr unsigned bytes = Type == Encoding::F32 ? 4 : 2;
+        Channel* c = history.data() + start;
+        if (!data) {
+            // Once the filters settle, zero input cannot affect the sums.
+            // The caller still advances every hop and updates the background.
+            bool settled = true;
+            for (unsigned i = 0; i < Width; ++i)
+                if (c[i].low != 0 || c[i].belowHigh != 0) settled = false;
+            if (settled) return;
+        }
+        // start is a multiple of four in the fixed 32-channel state array.
+        // The final stereo pair writes back only its two active lanes.
+        auto low = XMVectorSet(c[0].low, c[1].low, c[2].low, c[3].low);
+        auto below = XMVectorSet(c[0].belowHigh, c[1].belowHigh, c[2].belowHigh, c[3].belowHigh);
+        XMVECTOR sums[4];
+        for (unsigned b = 0; b < 4; ++b)
+            sums[b] = XMVectorSet(c[0].sums[b], c[1].sums[b], c[2].sums[b], c[3].sums[b]);
+        const auto lowK = XMVectorReplicate(lowRate);
+        const auto highK = XMVectorReplicate(highRate);
+        const auto floor = XMVectorReplicate(1e-15f);
+        for (unsigned i = 0; i < frames; ++i) {
+            const auto x = data ? load<Type, Width>(data + (i * channels + start) * bytes) : XMVectorZero();
+            low = XMVectorAdd(low, XMVectorMultiply(XMVectorSubtract(x, low), lowK));
+            below = XMVectorAdd(below, XMVectorMultiply(XMVectorSubtract(x, below), highK));
+            low = XMVectorAndInt(low, XMVectorGreaterOrEqual(XMVectorAndInt(low, g_XMAbsMask), floor));
+            below = XMVectorAndInt(below, XMVectorGreaterOrEqual(XMVectorAndInt(below, g_XMAbsMask), floor));
+            const auto mid = XMVectorSubtract(below, low);
+            const auto high = XMVectorSubtract(x, below);
+            sums[0] = XMVectorAdd(sums[0], XMVectorMultiply(low, low));
+            sums[1] = XMVectorAdd(sums[1], XMVectorMultiply(mid, mid));
+            sums[2] = XMVectorAdd(sums[2], XMVectorMultiply(high, high));
+            sums[3] = XMVectorAdd(sums[3], XMVectorMultiply(x, x));
+        }
+        for (unsigned k = 0; k < Width; ++k) {
+            c[k].low = XMVectorGetByIndex(low, k);
+            c[k].belowHigh = XMVectorGetByIndex(below, k);
+            for (unsigned b = 0; b < 4; ++b) c[k].sums[b] = XMVectorGetByIndex(sums[b], k);
+        }
+    }
+
+    template<Encoding Type>
+    void accumulateChannels(const unsigned char* data, unsigned frames, unsigned stride) noexcept {
+        unsigned i = 0;
+        if constexpr (Type == Encoding::F32 || Type == Encoding::S16) {
+            for (; i + 4 <= channels; i += 4) accumulate<Type, 4>(data, frames, i);
+            if (i + 2 <= channels) {
+                accumulate<Type, 2>(data, frames, i);
+                i += 2;
+            }
+        }
+        // Mono, odd final speaker or a less common format.
+        for (; i < channels; ++i) {
+            Channel c = history[i];
+            if (!data && c.low == 0 && c.belowHigh == 0) continue;
+            for (unsigned f = 0; f < frames; ++f)
+                add(c, data ? readSample(data + (f * channels + i) * stride, Type) : 0.f);
+            history[i] = c;
+        }
+    }
+
     // A shared -72 to 0 dBFS range keeps a quiet side quiet even during a loud
     // event on the other side. Background tracking affects only the accent.
     void measure(int mode, Cues& result) noexcept {
@@ -139,24 +251,39 @@ public:
     // Two 8 ms blocks form a sliding 16 ms window. Each input frame is consumed
     // once, so arbitrary WASAPI packet boundaries produce the same result.
     bool push(const float* samples, int mode, Cues& result) noexcept {
-        for (unsigned i = 0; i < channels; ++i) {
-            Channel& c = history[i];
-            const float sample = samples[i];
-            c.low += (sample - c.low) * lowRate;
-            c.belowHigh += (sample - c.belowHigh) * highRate;
-            if (std::abs(c.low) < 1e-15f) c.low = 0.f;
-            if (std::abs(c.belowHigh) < 1e-15f) c.belowHigh = 0.f;
-            const float middle = c.belowHigh - c.low;
-            const float high = sample - c.belowHigh;
-            c.sums[0] += c.low * c.low;
-            c.sums[1] += middle * middle;
-            c.sums[2] += high * high;
-            c.sums[3] += sample * sample;
-        }
+        for (unsigned i = 0; i < channels; ++i) add(history[i], samples[i]);
         if (++count < hop) return false;
         count = 0;
         measure(mode, result);
         return true;
+    }
+
+    // Consume an interleaved packet, with null denoting a WASAPI silent packet.
+    // stride is bytes per channel sample, validated by the capture format parser.
+    bool consume(const unsigned char* data, unsigned frames, Encoding type, unsigned stride,
+                 int mode, Cues& current, Cues& peaks) noexcept {
+        bool measured = false;
+        while (frames) {
+            const unsigned n = std::min(hop - count, frames);
+            switch (type) {
+            case Encoding::F32: accumulateChannels<Encoding::F32>(data, n, stride); break;
+            case Encoding::S16: accumulateChannels<Encoding::S16>(data, n, stride); break;
+            case Encoding::U8:  accumulateChannels<Encoding::U8>(data, n, stride); break;
+            case Encoding::S24: accumulateChannels<Encoding::S24>(data, n, stride); break;
+            case Encoding::S32: accumulateChannels<Encoding::S32>(data, n, stride); break;
+            case Encoding::F64: accumulateChannels<Encoding::F64>(data, n, stride); break;
+            }
+            if (data) data += n * channels * stride;
+            frames -= n;
+            count += n;
+            if (count == hop) {
+                count = 0;
+                measure(mode, current);
+                peaks.include(current);
+                measured = true;
+            }
+        }
+        return measured;
     }
 };
 

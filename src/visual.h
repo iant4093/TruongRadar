@@ -8,12 +8,16 @@ namespace radar {
 // All calls are made on the UI thread. Each view owns its presentation resources.
 class Visual {
 public:
+    static constexpr UINT modalMessage=WM_APP+8;
     Visual();
     ~Visual();
     Visual(const Visual&) = delete;
     Visual& operator=(const Visual&) = delete;
 
     void show(HWND owner, RECT screenBounds, bool companion, const Options& opts);
+    // An opaque control-panel child with the same rendering path as the
+    // companion. Child coordinates are relative to the parent client area.
+    void showPreview(HWND owner, RECT bounds, const Options& opts);
     // coverage follows the active profile: left/right, speaker map, activity only.
     void update(const Frame&, const Options&, int coverage = 0);
     // End capture and show a brief loss message only on an existing overlay.

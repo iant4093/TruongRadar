@@ -34,6 +34,57 @@ void sampleFormats() {
     check(readSample(reinterpret_cast<const unsigned char*>(&value), Encoding::F64) == -.375f, "64-bit float");
 }
 
+void packetEquivalence(unsigned rate, unsigned channels, uint32_t mask, Encoding type, unsigned stride) {
+    Analyzer scalar(rate, channels, mask), packet(rate, channels, mask);
+    Cues reference, current;
+    const unsigned hop = (rate + 62) / 125;
+    const unsigned lengths[]{1, hop - 1, 0, hop / 3, hop + 1, 2 * hop + 9};
+    uint32_t state = 77;
+    for (unsigned p = 0; p < 48; ++p) {
+        if (p == 37) {
+            scalar.reset();
+            packet.reset();
+        }
+        const bool silent = p == 0 || (p >= 10 && p < 27);
+        const int mode = p % 3;
+        const unsigned frames = lengths[p % 6];
+        // Deliberately unaligned input with no padding after the last lane.
+        std::vector<unsigned char> buffer(1 + frames * channels * stride);
+        unsigned char* data = buffer.data() + 1;
+        for (unsigned i = 0; i < frames * channels; ++i) {
+            state = state * 1664525u + 1013904223u;
+            const int noise = static_cast<int>(state >> 16) - 32768;
+            float x = static_cast<float>(noise) / (p % 4 ? 65536.f : 16777216.f);
+            if (p % 4 && i % 127 == 0) x = 1.7f;
+            if (i % 257 == 0) x = std::numeric_limits<float>::infinity();
+            if (i % 181 == 0) x = std::numeric_limits<float>::quiet_NaN();
+            auto* dest = data + i * stride;
+            if (type == Encoding::F32) std::memcpy(dest, &x, sizeof x);
+            else if (type == Encoding::F64) {
+                const double d = x;
+                std::memcpy(dest, &d, sizeof d);
+            } else std::memcpy(dest, &state, stride);
+        }
+        Cues expectedPeaks, peaks;
+        bool expected = false;
+        float sample[32]{};
+        for (unsigned f = 0; f < frames; ++f) {
+            if (!silent) {
+                for (unsigned c = 0; c < channels; ++c)
+                    sample[c] = readSample(data + (f * channels + c) * stride, type);
+            }
+            if (scalar.push(sample, mode, reference)) {
+                expectedPeaks.include(reference);
+                expected = true;
+            }
+        }
+        const bool emitted = packet.consume(silent ? nullptr : data, frames, type, stride, mode, current, peaks);
+        check(emitted == expected, "packet changed analysis timing");
+        check(reference.level == current.level && reference.accent == current.accent, "packet changed cue");
+        check(expectedPeaks.level == peaks.level && expectedPeaks.accent == peaks.accent, "packet changed peak");
+    }
+}
+
 void layout(unsigned rate, uint32_t mask, std::initializer_list<int> expected) {
     const unsigned count = static_cast<unsigned>(expected.size());
     unsigned channel = 0;
@@ -279,7 +330,21 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     sampleFormats();
+    packetEquivalence(48000, 2, 3, Encoding::U8, 1);
+    packetEquivalence(48000, 6, 0x3f, Encoding::S24, 3);
+    packetEquivalence(48000, 2, 3, Encoding::S32, 4);
+    packetEquivalence(48000, 3, 0x103, Encoding::F64, 8);
     for (unsigned rate : {44100u, 48000u, 96000u}) {
+        for (Encoding type : {Encoding::S16, Encoding::F32}) {
+            const unsigned stride = type == Encoding::S16 ? 2 : 4;
+            packetEquivalence(rate, 1, 4, type, stride);
+            packetEquivalence(rate, 2, 3, type, stride);
+            packetEquivalence(rate, 3, 0x103, type, stride);
+            packetEquivalence(rate, 6, 0x60f, type, stride);
+            packetEquivalence(rate, 8, 0x63f, type, stride);
+            packetEquivalence(rate, 30, 0, type, stride);
+            packetEquivalence(rate, 32, 0, type, stride);
+        }
         layout(rate, 4, {8});
         layout(rate, 3, {7, 3});
         layout(rate, 0x600, {7, 3});
@@ -304,7 +369,7 @@ int wmain(int argc, wchar_t** argv) {
     dynamics();
     appMatching();
     invalidSource();
-    std::puts("Audio format, direction, dynamics, app identity and capture scope checks passed.");
+    std::puts("Audio format, packet equivalence, direction, dynamics, app identity and capture scope checks passed.");
     if (argc == 2 && std::wstring(argv[1]) == L"--app-list") appSnapshot(apps());
     if (argc == 2 && std::wstring(argv[1]) == L"--live") smoke();
     return 0;

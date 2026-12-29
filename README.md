@@ -6,12 +6,12 @@
 
 See when game audio gets louder on your left or right.
 
-[![Download Windows installer](https://img.shields.io/badge/Windows_installer-0A84FF?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.1/TruongRadar-Windows-Setup.exe)
-[![Download x64 ZIP](https://img.shields.io/badge/x64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.1/TruongRadar-Windows-x64.zip)
-[![Download ARM64 ZIP](https://img.shields.io/badge/ARM64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.1/TruongRadar-Windows-arm64.zip)
+[![Download Windows installer](https://img.shields.io/badge/Windows_installer-0A84FF?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.2/TruongRadar-Windows-Setup.exe)
+[![Download x64 ZIP](https://img.shields.io/badge/x64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.2/TruongRadar-Windows-x64.zip)
+[![Download ARM64 ZIP](https://img.shields.io/badge/ARM64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.2/TruongRadar-Windows-arm64.zip)
 
 [![CI](https://github.com/iant4093/TruongRadar/actions/workflows/ci.yml/badge.svg)](https://github.com/iant4093/TruongRadar/actions/workflows/ci.yml)
-![Windows preview](https://img.shields.io/badge/Windows_x64_%26_ARM64-v0.2.1_preview-555555)
+![Windows preview](https://img.shields.io/badge/Windows_x64_%26_ARM64-v0.2.2_preview-555555)
 
 </div>
 
@@ -46,9 +46,9 @@ TruongRadar is a free, open-source Windows app for Deaf and hard-of-hearing play
 
 Use **Windows 11 x64 or ARM64** for per-app capture. On Windows 10 22H2 x64, choose an **All apps** output. [Microsoft’s per-app audio API](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) requires build 20348 or later.
 
-On x64, run the installer for your Windows account. On either architecture, extract the matching ZIP and open `TruongRadar.exe`. This preview has no Windows publisher signature. Compare your download with `SHA256SUMS` on the [release page](https://github.com/iant4093/TruongRadar/releases/tag/v0.2.1). GitHub build attestations are included.
+On x64, run the installer for your Windows account. On either architecture, extract the matching ZIP and open `TruongRadar.exe`. This preview has no Windows publisher signature. Compare your download with `SHA256SUMS` on the [release page](https://github.com/iant4093/TruongRadar/releases/tag/v0.2.2). GitHub build attestations are included.
 
-**Updating from v0.2.0** · Quit from the tray or press **Ctrl + Q** in TruongRadar, then run the new installer or replace your extracted copy. Existing profiles stay in place. You may need to select a pinned display once more. Choose **Automatic** if you want the radar to follow the main or secondary display when your setup changes.
+**Updating TruongRadar** · Quit from the tray or press **Ctrl + Q** in TruongRadar, then run the new installer or replace your extracted copy. Existing profiles stay in place. You may need to select a pinned display once more. Choose **Automatic** if you want the radar to follow the main or secondary display when your setup changes.
 
 ## Try it by sight
 
@@ -93,7 +93,7 @@ TruongRadar uses Windows playback audio and desktop windows. It does not inject 
 
 | Area | Stack |
 | --- | --- |
-| App | C++20, Win32 and Direct2D |
+| App | C++20, Win32, Direct2D panels and transparent Windows overlays |
 | Audio | Windows Audio Session API (WASAPI) loopback |
 | Delivery | GitHub Actions, Inno Setup and ZIP |
 
@@ -109,6 +109,23 @@ pwsh -File ./tests/install.ps1
 
 On an ARM64 PC, add `-Arch arm64` to each command and use the Visual Studio ARM64 tools. Packaging writes the portable ZIP and checksums to `dist/`. The x64 build also verifies a pinned Inno Setup download and builds an installer. The installer test uses an isolated folder to check startup, repair and removal.
 
-On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v0.2.0 download and check that user files survive removal.
+On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v0.2.1 download and check that user files survive removal.
+
+### Measure performance
+
+Run `pwsh -File ./build.ps1 -Benchmark` for an offscreen 60 Hz workload. It generates synthetic 48 kHz audio in memory, analyzes every sample, and draws each combination of layout, destination and response with the control preview open. It never plays sound, opens a capture device or reads your desktop.
+
+After a test or benchmark build, you can repeat a specific case. This example runs all three layouts at 60 Hz with 7.1 input, both displays and the live preview.
+
+```powershell
+./build/x64/benchmark/performance.exe 20 60 1 1 2 -1 0 8 1080
+```
+
+Arguments in order are duration in seconds, refresh rate (30 or 60), timing (0 for replay or 1 for paced), preview (0 or 1), destination (0 overlay, 1 window, 2 both), style (0 arcs, 1 edges, 2 mini), response (0 Balanced, 1 Quiet, 2 Continuous), channel count (1, 2, 6 or 8) and overlay height in pixels. Use -1 to sweep destinations, styles or responses, and 0 for all channel counts.
+
+- **Replay** processes the requested number of frames without sleeping. `cpu_pct` estimates total CPU use at the target rate from process CPU time per frame across all logical processors. Use long runs to reduce timer rounding.
+- **Paced** uses the live display clock. Check `hz_observed`, `p95_gap_ms` between frame starts and `p95_ms` for processing and drawing. Windows CPU counters can miss short bursts of work in paced runs.
+
+Results depend on hardware and display settings. These tests exclude live device capture, game load, desktop composition and the time until pixels appear on a monitor.
 
 TruongRadar is licensed under the [MIT License](LICENSE).

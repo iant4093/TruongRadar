@@ -3,6 +3,7 @@
 #include "visual.h"
 #include "signal.h"
 #include "check.h"
+#include "cadence.h"
 
 #include <roapi.h>
 #include <cwchar>
@@ -44,7 +45,9 @@ public:
     Capture capture;
     AppHandle hiddenApp;
     Envelope envelope;
-    Visual overlay, companion;
+    Visual overlay, companion, previewPanel;
+    Cadence cadence;
+    bool popup=false, sizing=false, modal=false, companionModal=false;
     Frame frame{};
     vector<ScreenInfo> displays;
     DWORD pid=0;
@@ -169,15 +172,26 @@ public:
     }
     void timer() {
         KillTimer(hwnd,Timer);
-        if (live || (playing && (previewOut || (page<2 && IsWindowVisible(hwnd) && !IsIconic(hwnd))))) {
+        const bool needed=live || (playing && (previewOut || (page<2 && IsWindowVisible(hwnd) && !IsIconic(hwnd))));
+        // Windows dispatches modal dialog, menu and resize messages in a
+        // separate loop. Only use the precise clock in our own live loop.
+        if (live && !suspended && !popup && !sizing && !modal && !companionModal && cadence.start(config.rate)) return;
+        cadence.stop();
+        if (needed) {
             SetTimer(hwnd,Timer,suspended?180:live?std::max(8,1000/config.rate):33,nullptr);
         }
+    }
+    void onDeadline() {
+        cadence.advance();
+        if (!cadence.handle()) SetTimer(hwnd,Timer,1000/config.rate,nullptr);
+        tick();
     }
     void stop(bool lost=false) {
         // On the next manual start, re-resolve the executable instead of using a stale session.
         if (live && p().application) { pid=0; selectedCreation=0; }
         hiddenApp.reset();
         live=playing=previewOut=suspended=overlayVisible=companionClosed=false;
+        cadence.stop();
         KillTimer(hwnd,Timer);
         if (lost) overlay.captureLost(); else overlay.hide();
         companion.hide(); capture.stop(); envelope={}; frame={};
@@ -283,6 +297,7 @@ public:
             const auto v=opts();
             overlay.update(f,v,p().coverage); companion.update(f,v);
         }
+        if (visible && page<2 && previewPanel.handle()) previewPanel.update(sample(),opts());
         if (lastStatus!=status() || old.channels!=frame.channels || old.mask!=frame.mask) {
             lastStatus=status();
             tray(NIM_MODIFY);
@@ -296,7 +311,7 @@ public:
                 SetWindowTextW(hwnd,(L"TruongRadar  ·  "+lastStatus).c_str());
                 InvalidateRect(hwnd,nullptr,FALSE);
             }
-        } else if (visible && page<2 && (playing || old.level!=frame.level || old.accent!=frame.accent)) {
+        } else if (visible && page<2 && !previewPanel.handle() && (playing || old.level!=frame.level || old.accent!=frame.accent)) {
             InvalidateRect(hwnd,&preview,FALSE);
         }
     }
@@ -342,6 +357,10 @@ void Controller::layout() {
     content=end-left;
     mid=end-std::clamp(content*43/100,325,440);
     preview=box(left+1,147,mid-left-24,btm-147-110);
+    if (page<2) {
+        previewPanel.showPreview(hwnd,preview,opts());
+        previewPanel.update(sample(),opts());
+    } else if (previewPanel.handle()) previewPanel.hide();
     auto previous=std::move(elements);
     elements.clear();
     lastTabStop=nullptr;
@@ -479,7 +498,7 @@ void Controller::paint(HDC dc) {
         const int width=mid-left-50;
         text(dc,live?L"Live preview":L"Silent preview",box(left+15,109,width/2,30),pal.ink,14,600);
         text(dc,live?coverage():L"Demo only",box(left+width/2+12,109,width/2,30),pal.accent,13,600,DT_RIGHT);
-        drawPreview(dc,preview,sample(),opts());
+        if (!previewPanel.handle()||!IsWindowVisible(hwnd)) drawPreview(dc,preview,sample(),opts());
         if (page==0) {
             wstring hint=live?status():previewOut?L"Visual demo only. No audio capture.":
                 p().application?L"App capture includes child processes.":L"Includes every app on this output.";
@@ -532,7 +551,7 @@ void Controller::paint(HDC dc) {
             text(dc,L"Start radar reuses your saved app when one session matches. Otherwise, choose it again.",box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
         } else text(dc,L"Use a unique name up to 40 characters long.",box(left,272,content,34),pal.dim);
     } else {
-        text(dc,L"TruongRadar  ·  0.2.1",box(left,439,content-205,34),pal.ink,18,600);
+        text(dc,L"TruongRadar  ·  0.2.2",box(left,439,content-205,34),pal.ink,18,600);
         const wchar_t* info=config.readOnly?
             L"Could not read settings.json. Your original file is untouched. To start fresh, quit the app, rename the file in the settings folder and reopen TruongRadar.":
             saveFailed?L"Could not save changes. Make sure the settings folder is writable and has free space.":
@@ -772,10 +791,12 @@ LRESULT Controller::handle(UINT msg,WPARAM w,LPARAM l) {
                               std::min(min.bottom-min.top,mi.rcWork.bottom-mi.rcWork.top)};
         return 0;
     }
-    case WM_SETTINGCHANGE: {
+    case WM_THEMECHANGED: case WM_SYSCOLORCHANGE: case WM_SETTINGCHANGE: {
         BOOL animations=TRUE;
         if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animations,0)) reduced=!animations;
-        colors(config.theme); layout();
+        colors(config.theme);
+        if (previewPanel.handle()) SendMessageW(previewPanel.handle(),msg,w,l);
+        layout();
         if (previewOut && !playing) tick();
         return 0;
     }
@@ -823,7 +844,13 @@ LRESULT Controller::handle(UINT msg,WPARAM w,LPARAM l) {
     case WM_COMMAND:
         if (HIWORD(w)==BN_CLICKED && elements.contains(LOWORD(w))) command(LOWORD(w));
         return 0;
-    case WM_TIMER: if (w==Timer) tick(); return 0;
+    case WM_ENTERMENULOOP: case WM_EXITMENULOOP:
+        popup=msg==WM_ENTERMENULOOP; timer(); break;
+    case WM_ENTERSIZEMOVE: case WM_EXITSIZEMOVE:
+        sizing=msg==WM_ENTERSIZEMOVE; timer(); break;
+    case WM_ENABLE: modal=!w; timer(); break;
+    case Visual::modalMessage: companionModal=w!=0; timer(); return 0;
+    case WM_TIMER: if (w==Timer && !cadence.handle()) tick(); return 0;
     case WM_HOTKEY: if (w==1 && IsWindowEnabled(hwnd)) command(Action); return 0;
     case WM_APP+7:
         if (p().destination==2) {companionClosed=true; companion.hide();}
@@ -845,7 +872,7 @@ LRESULT Controller::handle(UINT msg,WPARAM w,LPARAM l) {
         exiting=true;
         for (auto& [id,element]:elements) clearDescription(GetDlgItem(hwnd,id));
         clearDescription(input);
-        persist(); stop();
+        persist(); stop(); previewPanel.hide();
         if (registered) UnregisterHotKey(hwnd,1);
         tray(NIM_DELETE);
         PostQuitMessage(0); return 0;
@@ -914,7 +941,30 @@ int run(HINSTANCE instance,const wstring& args) {
     }
     if (args!=L"--tray" || !c.trayAdded) ShowWindow(h,SW_SHOWNORMAL);
     MSG msg{};
-    while (GetMessageW(&msg,nullptr,0,0)>0) {
+    unsigned pending=0;
+    for (;;) {
+        // Give both panels and pending input a chance to run after a slow
+        // frame. Bound the batch so a busy queue cannot starve the next tick.
+        if (pending && PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+            --pending;
+        } else {
+            pending=0;
+            HANDLE deadline=c.cadence.handle();
+            const DWORD result=MsgWaitForMultipleObjectsEx(deadline?1:0,deadline?&deadline:nullptr,
+                INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            if (result==WAIT_FAILED) {
+                if (deadline) {
+                    c.cadence.stop();
+                    SetTimer(h,Timer,1000/c.config.rate,nullptr);
+                }
+                if (GetMessageW(&msg,nullptr,0,0)<=0) break;
+            } else {
+                if (deadline && result==WAIT_OBJECT_0) c.onDeadline();
+                pending=16;
+                continue;
+            }
+        }
+        if (msg.message==WM_QUIT) break;
         if (msg.message==WM_KEYDOWN && IsWindowEnabled(h) && (msg.hwnd==h||IsChild(h,msg.hwnd))) {
             if (GetKeyState(VK_CONTROL)<0) {
                 if (msg.wParam=='Q') {c.command(Exit);continue;}

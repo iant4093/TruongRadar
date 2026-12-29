@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Test,[ValidateSet('x64','arm64')][string]$Arch = 'x64')
+param([switch]$Test,[ValidateSet('x64','arm64')][string]$Arch = 'x64',[switch]$Benchmark)
 $ErrorActionPreference = 'Stop'
 $Arch = $Arch.ToLowerInvariant()
 $nativeArm = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64'
@@ -39,6 +39,15 @@ try {
     $objects = $sources | ForEach-Object { "$obj\$([IO.Path]::GetFileNameWithoutExtension($_)).obj" }
     & link.exe /nologo @objects "$obj\app.res" /SUBSYSTEM:WINDOWS /OUT:dist\TruongRadar.exe /MANIFEST:EMBED /MANIFESTINPUT:assets\app.manifest @link
     if ($LASTEXITCODE) { throw 'Link failed' }
+    if ($Test -or $Benchmark) {
+        # Use the same drawing code, with the companion positioned off-screen.
+        # Keep this object out of the shipping link, including on rebuilds.
+        $perfDir=Join-Path $obj 'benchmark'
+        New-Item -ItemType Directory -Force -Path $perfDir | Out-Null
+        $perfFlags=$flags | Where-Object { $_ -notlike '/Fo*' }
+        & cl.exe @perfFlags /DTRUONGRADAR_BENCHMARK "/Fo$perfDir\" tests\performance.cpp src\visual.cpp "/Fe$perfDir\performance.exe" /link /MANIFEST:EMBED /MANIFESTINPUT:assets\app.manifest @link
+        if ($LASTEXITCODE) { throw 'Performance test build failed' }
+    }
     if ($Test) {
         $env:TRUONGRADAR_TEST_DIR = Join-Path $PWD "$obj\test-settings"
         New-Item -ItemType Directory -Path $env:TRUONGRADAR_TEST_DIR -Force | Out-Null
@@ -56,6 +65,10 @@ try {
         if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'Smoke test timed out' }
         if ($process.ExitCode) { throw "Application smoke test failed ($($process.ExitCode))" }
         Write-Output 'Application smoke test passed.'
+    }
+    if ($Benchmark) {
+        & "$perfDir\performance.exe" 30 60 0 1
+        if ($LASTEXITCODE) { throw 'Performance test failed' }
     }
 } finally {
     $env:TRUONGRADAR_TEST_DIR = $previousTestDir
