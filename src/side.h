@@ -10,10 +10,18 @@ struct SideCue {
     // -1 means quiet or no new reading. 0 means audible but ambiguous.
     int index=-1;
     float level{}, accent{};
+
+    bool operator==(const SideCue&) const = default;
+};
+
+struct SideHistory {
+    int active=-1, pending=-1;
 };
 
 inline SideCue clearSide(const std::array<float,9>& levels,
-                         const std::array<float,9>& accents, int previous=-1) noexcept {
+                         const std::array<float,9>& accents, SideHistory* history=nullptr) noexcept {
+    const SideHistory prior=history?*history:SideHistory{};
+    if (history) *history={};
     const int left=levels[0]>levels[7]?0:7;
     const int right=levels[2]>levels[3]?2:3;
     const int l=levels[6]>levels[left]?6:left;
@@ -26,8 +34,16 @@ inline SideCue clearSide(const std::array<float,9>& levels,
     // Ignore very low levels (< -54 dBFS). A side must lead by 4 dB to
     // appear. Keep it down to 3 dB to prevent flicker at the boundary.
     if (strength < .25f) return {};
-    const float margin=strength-levels[fromLeft?r:l];
-    if (margin*72.f < (previous==side?3.f:4.f)) return {0};
+    const float leadDb=(strength-levels[fromLeft?r:l])*72.f;
+    if (leadDb < (prior.active==side?3.f:4.f)) return {0};
+    // Ignore one-hop fluctuations near the threshold. A distinct impulse
+    // (6 dB or more) still appears on its first hop. Static previews have
+    // no history and show what a sustained lead would look like.
+    if (history && leadDb<6.f && prior.active!=side && prior.pending!=side) {
+        history->pending=side;
+        return {0};
+    }
+    if (history) history->active=side;
     return {side,strength,accents[winner]};
 }
 }

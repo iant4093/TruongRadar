@@ -177,7 +177,7 @@ class Analyzer {
     std::array<int, 32> positions{};
     unsigned channels, hop, sampleRate, count = 0;
     uint64_t expectedStart = 0;
-    int previousSide = -1;
+    SideHistory sideHistory;
     bool tailRead = false;
     float lowRate, highRate;
 
@@ -322,8 +322,8 @@ class Analyzer {
                 result.accent[index] = std::max(result.accent[index], rise * std::min(1.f, 3.f * strength));
             }
         }
-        if (mode==3) result.side=clearSide(result.level,result.accent,previousSide);
-        previousSide=result.side.index;
+        if (mode==3) result.side=clearSide(result.level,result.accent,&sideHistory);
+        else sideHistory={};
     }
 
 public:
@@ -341,7 +341,7 @@ public:
         history = {};
         count = 0;
         expectedStart = 0;
-        previousSide = -1;
+        sideHistory = {};
         tailRead = false;
     }
 

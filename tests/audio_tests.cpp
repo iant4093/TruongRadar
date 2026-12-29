@@ -47,7 +47,7 @@ void packetEquivalence(unsigned rate, unsigned channels, uint32_t mask, Encoding
             packet.reset();
         }
         const bool silent = p == 0 || (p >= 10 && p < 27);
-        const int mode = p % 3;
+        const int mode = (p / 3) % 4;
         const unsigned frames = lengths[p % 6];
         // Deliberately unaligned input with no padding after the last lane.
         std::vector<unsigned char> buffer(1 + frames * channels * stride);
@@ -82,6 +82,7 @@ void packetEquivalence(unsigned rate, unsigned channels, uint32_t mask, Encoding
         const bool emitted = packet.consume(silent ? nullptr : data, frames, type, stride, mode, current, peaks);
         check(emitted == expected, "packet changed analysis timing");
         check(reference.level == current.level && reference.accent == current.accent, "packet changed cue");
+        check(reference.side == current.side && expectedPeaks.side == peaks.side, "packet changed side decision");
         check(expectedPeaks.level == peaks.level && expectedPeaks.accent == peaks.accent, "packet changed peak");
     }
 }
@@ -160,7 +161,7 @@ void stalledReader() {
 }
 
 void idleTail() {
-    for (int mode : {0, 1, 2}) {
+    for (int mode : {0, 1, 2, 3}) {
         Analyzer a(48000, 2, 3);
         Cues current, peaks, tail;
         float samples[480 * 2]{};
@@ -171,11 +172,12 @@ void idleTail() {
         auto uninterrupted = a;
         check(a.hasTail() && a.takeTail(mode, tail) && tail.level[3] > .7f && !tail.level[7],
               "isolated final impulse survives endpoint idle");
+        if (mode == 3) check(tail.side.index == 3, "clear isolated tail needs no extra packet");
         check(!a.hasTail() && !a.takeTail(mode, tail) && !tail.active(), "idle cannot replay a tail");
         Cues next, nextPeaks;
         check(a.consume(nullptr, 288, Encoding::F32, 4, mode, current, peaks) &&
               uninterrupted.consume(nullptr, 288, Encoding::F32, 4, mode, next, nextPeaks) &&
-              current.level == next.level && current.accent == next.accent && !a.hasTail(),
+              current.level == next.level && current.accent == next.accent && current.side == next.side && !a.hasTail(),
               "idle probe leaves subsequent hop timing and filter state untouched");
 
         a.reset();
@@ -333,6 +335,44 @@ struct ClearSideInput {
     }
 };
 
+void clearSideStability() {
+    SideHistory history;
+    const auto decide = [&](float leadDb) {
+        std::array<float, 9> levels{};
+        levels[7] = .6f + leadDb / 72.f;
+        levels[3] = .6f;
+        return clearSide(levels, {}, &history).index;
+    };
+    for (int n = 0; n < 125; ++n) {
+        check(decide(4.5f) == 0 && decide(0) == 0, "centered audio cancels a tentative side");
+        check(decide(-5.f) == 0 && decide(5.f) == 0 && decide(-5.f) == 0 && decide(0) == 0,
+              "alternating marginal readings never confirm each other");
+    }
+    check(decide(4.5f) == 0 && decide(4.5f) == 7 && decide(3.2f) == 7,
+          "a sustained marginal lead starts on the second hop and holds at 3 dB");
+    check(decide(-6.1f) == 3 && decide(6.1f) == 7, "clear reversals need no confirmation");
+    check(decide(-5.9f) == 0 && decide(-5.9f) == 3, "a marginal reversal clears the old winner first");
+    check(decide(0) == 0 && decide(5.f) == 0 && decide(3.5f) == 0 && decide(5.f) == 0,
+          "an unconfirmed lead cannot use the hold threshold");
+    check(clearSide({}, {}, &history).index == -1 && decide(5.f) == 0, "silence clears a pending cue");
+
+    for (unsigned rate : {44100u, 48000u, 96000u}) {
+        Analyzer analyzer(rate, 2, 3);
+        Cues reading;
+        const auto hop = [&](float left, float right) {
+            const float pair[]{left, right};
+            for (unsigned i = 0; i < (rate + 62) / 125; ++i)
+                if (analyzer.push(pair, 3, reading)) return reading.side.index;
+            return -2;
+        };
+        check(hop(.17f, .1f) == 0, "first 8 ms near the threshold stays dark");
+        analyzer.reset();
+        check(hop(.17f, .1f) == 0 && hop(.17f, .1f) == 7, "a reset cannot confirm the previous lead");
+        analyzer.reset();
+        check(hop(.1f, .22f) == 3, "a distinct first sound appears within one hop");
+    }
+}
+
 void clearSidePipeline() {
     const auto only = [](const Frame& f, int side) {
         const int opposite = side == 7 ? 3 : 7;
@@ -344,7 +384,8 @@ void clearSidePipeline() {
     {
         ClearSideInput in;
         check(neither(in.draw(100, {.157f, .1f})), "3.92 dB cannot start Clear side");
-        check(only(in.draw(116, {.16f, .1f}), 7), "4.08 dB starts Clear side");
+        in.analyzer.reset();
+        check(only(in.draw(116, {.16f, .1f}), 7), "4.08 dB starts Clear side after two hops");
         check(only(in.draw(132, {.142f, .1f}), 7), "3.05 dB holds an established lead");
         in.draw(148, {.14f, .1f}); // allow one mixed window on release
         check(neither(in.draw(164, {.14f, .1f})), "2.92 dB releases despite a long trail");
@@ -633,6 +674,7 @@ int wmain(int argc, wchar_t** argv) {
     unsupported.mask = 0x604;
     check(!checkableLayout(unsupported), "surround control requires both front channels");
     dynamics();
+    clearSideStability();
     clearSidePipeline();
     appMatching();
     invalidSource();
