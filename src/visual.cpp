@@ -860,7 +860,8 @@ struct Visual::Impl {
     struct GlyphPixel { unsigned index; DWORD value; };
     std::vector<GlyphPixel> glyphs;
     std::wstring caption;
-    bool softwarePanel{};
+    static constexpr size_t panelPixelLimit=1048576;
+    bool softwarePanel{}, fallbackTarget{};
     RECT screen{}, normal{};
     UINT savedDpi{};
     bool companion{}, preview{}, retry{}, refreshPending{}, panelDeferred{};
@@ -969,8 +970,12 @@ struct Visual::Impl {
         case WM_SIZE:
             if (wp != SIZE_MINIMIZED) {
                 self->discardBackdrop();
-                if (self->target && FAILED(self->target->Resize(
-                        D2D1::SizeU(LOWORD(lp), HIWORD(lp))))) self->target.Reset();
+                const auto size=D2D1::SizeU(LOWORD(lp), HIWORD(lp));
+                // A large software-rendered panel may now fit the DIB cache.
+                const bool retrySmall=self->fallbackTarget &&
+                    static_cast<size_t>(size.width)*size.height<=panelPixelLimit;
+                if (self->target && (retrySmall || FAILED(self->target->Resize(size))))
+                    self->target.Reset();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -1000,7 +1005,7 @@ struct Visual::Impl {
         const SIZE size{r.right, r.bottom};
         const auto count=static_cast<size_t>(size.cx)*size.cy;
         // Two top-down bitmaps, 8 MiB combined at the upper bound.
-        if (count>1048576) return false;
+        if (count>panelPixelLimit) return false;
         if (!guides.dc || guides.size.cx!=size.cx || guides.size.cy!=size.cy) {
             if (!guides.resize(size) || !panel.resize(size)) return false;
             // Use the actual panel's layout for the guides, omitting the
@@ -1061,6 +1066,7 @@ struct Visual::Impl {
             return;
         }
         if (!target && !softwarePanel && graphics().factory) {
+            fallbackTarget=false;
             auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_HARDWARE);
             props.dpiX = props.dpiY = 96;
             // The app controls the update rate. Avoid waiting for this
@@ -1085,7 +1091,7 @@ struct Visual::Impl {
                 D2D1::PixelFormat(),96.f,96.f);
             const auto windowProps=D2D1::HwndRenderTargetProperties(
                 hwnd,D2D1::SizeU(r.right,r.bottom),D2D1_PRESENT_OPTIONS_IMMEDIATELY);
-            graphics().factory->CreateHwndRenderTarget(props,windowProps,&target);
+            fallbackTarget=SUCCEEDED(graphics().factory->CreateHwndRenderTarget(props,windowProps,&target));
         }
         Canvas cv(target.Get());
         if (cv.brush) {

@@ -650,6 +650,12 @@ void windowTests() {
     Visual preview;
     preview.showPreview(pane, {0,0,width,height}, {});
     panelPixelTests(preview, false);
+    // Exceed the small-panel cache limit, then return to the original size.
+    preview.showPreview(pane, {0,0,1200,960}, {});
+    preview.update(frame, opts);
+    UpdateWindow(preview.handle());
+    preview.showPreview(pane, {0,0,width,height}, {});
+    panelPixelTests(preview, false);
     preview.hide();
     SendMessageW(pane, WM_CLOSE, 0, 0);
     MSG msg{};
