@@ -1,6 +1,7 @@
 #include "analysis.h"
 #include "audio.h"
 #include "check.h"
+#include "signal.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -84,6 +85,10 @@ void dynamics() {
 void routeCheck(unsigned rate, DWORD mask) {
     using namespace channelCheck;
     const unsigned channels = static_cast<unsigned>(std::popcount(mask));
+    Frame source;
+    source.channels = static_cast<int>(channels);
+    source.mask = mask;
+    check(checkableLayout(source), "usable route admitted to the channel check");
     const unsigned frames = rate / 5;
     const unsigned steps = channels > 2 ? channels + 4 : channels;
     std::vector<float> buffer(frames * channels);
@@ -113,6 +118,9 @@ void routeCheck(unsigned rate, DWORD mask) {
             peaks.level[4] = .4f;
             check(score(peaks.level, expected, true, both) == Verdict::SurroundFromStereo,
                   "stereo upmix detected");
+            peaks.level[4] = .18f;
+            check(score(peaks.level, expected, true, both) == Verdict::SurroundFromStereo,
+                  "quiet rear activity from a stereo control must not pass");
         } else {
             const int other = (expected + 1) % 9;
             peaks.level[other] = peaks.level[expected];
@@ -178,6 +186,7 @@ void appSnapshot(const std::vector<App>& choices) {
 void invalidSource() {
     Capture capture;
     capture.setMode(1);
+    const auto initial = capture.frame().streamId;
     const auto expected = created(GetCurrentProcess());
     const auto reject = [&](DWORD pid, ULONGLONG stamp) {
         capture.start({}, pid, stamp);
@@ -189,8 +198,11 @@ void invalidSource() {
     reject(GetCurrentProcessId(), expected + 1);
     reject(GetCurrentProcessId(), 0);
     reject(0, expected);
+    capture.start(std::wstring(L"output\0suffix", 13), 0);
+    check(capture.frame().failed && !capture.frame().running, "truncated endpoint identity");
     capture.stop();
     check(capture.frame().status == L"Paused" && !capture.frame().failed, "pause clears failure");
+    check(capture.frame().streamId != initial, "replacement snapshots retain stream boundaries");
 }
 
 void processExit() {
@@ -241,6 +253,13 @@ void smoke() {
     }
     processExit();
     check(!endpoints.empty(), "active output needed for live test");
+    capture.start(L"{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}", 0);
+    Sleep(1750); // long enough for an automatic retry
+    const auto missing = capture.frame();
+    check(!missing.running && !missing.channels && !missing.failed && missing.level == Cues{}.level,
+          "missing pinned output must wait without switching to default");
+    capture.stop();
+    check(capture.frame().status == L"Paused", "pause during reconnect");
     for (const auto& id : {std::wstring{}, endpoints.front().id}) {
         capture.start(id, 0);
         const Frame output = waitForStart(capture);
@@ -263,6 +282,7 @@ int wmain(int argc, wchar_t** argv) {
     for (unsigned rate : {44100u, 48000u, 96000u}) {
         layout(rate, 4, {8});
         layout(rate, 3, {7, 3});
+        layout(rate, 0x600, {7, 3});
         layout(rate, 0x30, {8, 8});
         layout(rate, 0, {7, 3});
         layout(rate, 0x3f, {0, 2, 1, 8, 6, 4});
@@ -271,8 +291,16 @@ int wmain(int argc, wchar_t** argv) {
         layout(rate, 0x103, {0, 2, 5});
         layout(rate, 0, {8, 8, 8, 8, 8, 8});
         layout(rate, 3, {8, 8, 8, 8});
-        for (DWORD mask : {3u, 0x3fu, 0x60fu, 0x63fu}) routeCheck(rate, mask);
+        layout(rate, 0xc3, {8, 8, 8, 8});
+        for (DWORD mask : {3u, 0x600u, 0x3fu, 0x60fu, 0x63fu}) routeCheck(rate, mask);
     }
+    Frame unsupported;
+    unsupported.channels = 2;
+    unsupported.mask = 0x30;
+    check(!checkableLayout(unsupported), "rear pair is not supported stereo");
+    unsupported.channels = 3;
+    unsupported.mask = 0x604;
+    check(!checkableLayout(unsupported), "surround control requires both front channels");
     dynamics();
     appMatching();
     invalidSource();

@@ -31,6 +31,13 @@ constexpr float threshold = .004f;
 constexpr wchar_t className[] = L"TruongRadar.Display";
 constexpr DWORD overlayFlags = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
                                WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+constexpr UINT refreshDisplay = WM_APP + 31;
+
+bool contrastTheme() {
+    HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW), 0, nullptr};
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON);
+}
 
 float unit(float value) {
     return std::isfinite(value) ? std::clamp(value, 0.f, 1.f) : 0.f;
@@ -130,11 +137,14 @@ Layout layout(float w, float h, View view, float dpi, const Options& o) {
     const float scale = std::max(.10f, preview ? shortSide / 350.f : dpi / 96.f);
     const float gap = std::min(20.f * scale, shortSide * .07f);
     const float span = std::max(1.f, std::min(w, h - (companion ? 46.f * scale : 0.f)));
-    const float limit = std::max(1.f, span * .5f - gap);
+    const float edgeWeight = std::clamp(o.thickness, 1, 64) * scale;
+    // At full attack the fill reaches 0.58 widths on either side of its
+    // path. Reserve room for that plus the stronger side's outline and glow.
+    const float guard = edgeWeight * .58f + 6.f * scale;
+    const float limit = std::max(1.f, span * .5f - std::max(gap, guard));
     const float desired = companion ? span * std::clamp(o.radius / 360.f, .14f, .44f)
                                     : std::clamp(o.radius, 12, 2000) * scale;
     const float r = std::min(limit, desired * (mini ? (companion ? .78f : .47f) : 1.f));
-    const float edgeWeight = std::clamp(o.thickness, 1, 64) * scale;
     const float weight = std::max(1.f, o.style == 1 ? std::min(shortSide * .05f, edgeWeight)
         : std::min(r * .25f, edgeWeight * (mini && !companion ? .73f : 1.f)));
     const float reach = std::min(shortSide * .5f, r + weight + 6.f * scale);
@@ -144,10 +154,8 @@ Layout layout(float w, float h, View view, float dpi, const Options& o) {
         c.x = std::clamp(c.x + scale * o.x, reach, w - reach);
         c.y = std::clamp(c.y + scale * o.y, reach, h - reach);
     }
-    HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW), 0, nullptr};
-    const bool high = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) &&
-        (contrast.dwFlags & HCF_HIGHCONTRASTON);
-    return {w, h, scale, c, r, weight, weight * .5f + scale * 7.f, high};
+    const float inset = std::max(weight * .5f + scale * 7.f, weight * .58f + 6.f * scale);
+    return {w, h, scale, c, r, weight, inset, contrastTheme()};
 }
 
 void reference(Canvas& cv, const Layout& box, int style) {
@@ -277,7 +285,7 @@ void paintEdge(Canvas& cv, const Layout& box, int index, const Cue& q) {
 }
 
 bool active(const Frame& frame) {
-    return frame.running && std::any_of(frame.level.begin(), frame.level.end(),
+    return frame.running && !frame.failed && std::any_of(frame.level.begin(), frame.level.end(),
         [](float value) { return unit(value) > threshold; });
 }
 void scene(Canvas& cv, const Layout& box, const Frame& frame, const Options& o, View view) {
@@ -285,7 +293,7 @@ void scene(Canvas& cv, const Layout& box, const Frame& frame, const Options& o, 
     const auto background = box.highContrast ? tint(GetSysColor(COLOR_WINDOW)) : ink(0x101214);
     cv.target->Clear(overlay ? ink(0, 0.f) : background);
     if (!overlay) reference(cv, box, o.style);
-    if (frame.running && o.opacity > 0) {
+    if (frame.running && !frame.failed && o.opacity > 0) {
         for (int i = 0; i < 9; ++i) {
             if (unit(frame.level[i]) <= threshold) continue;
             const Cue q = cue(frame, i, box, o);
@@ -303,10 +311,14 @@ void scene(Canvas& cv, const Layout& box, const Frame& frame, const Options& o, 
     }
     if (view == View::Companion) {
         const float size = std::clamp(14.f * box.scale, 11.f, 36.f);
-        const float y = o.style == 1 ? box.h * .5f : box.h - 22.f * box.scale;
+        // In edge mode keep the label below the maximum neutral ring. The
+        // text stays fixed even when the activity level varies.
+        const float y = o.style == 1 ?
+            box.center.y + .6f * (box.radius + box.weight) + size * 1.5f :
+            box.h - 22.f * box.scale;
         const auto rect = D2D1::RectF(19.f * box.scale, y - 1.45f * size,
                                       box.w - 19.f * box.scale, y + 1.45f * size);
-        std::wstring label = frame.status;
+        std::wstring label = frame.failed ? L"Capture lost" : frame.status;
         if (!frame.running && label.empty()) label = L"Paused";
         if (frame.running && label.empty()) label = active(frame) ? L"Live" : L"Live   \u00b7   Quiet";
         if (auto* format = graphics().format(size)) {
@@ -532,9 +544,7 @@ struct Notice {
         auto* target = gfx.bind(layer.dc, RECT{0, 0, w, h});
         Canvas cv(target);
         if (!cv.brush) return false;
-        HIGHCONTRASTW hc{sizeof(HIGHCONTRASTW), 0, nullptr};
-        const bool high = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) &&
-            (hc.dwFlags & HCF_HIGHCONTRASTON);
+        const bool high = contrastTheme();
         const auto foreground = high ? tint(GetSysColor(COLOR_WINDOWTEXT)) :
             state == State::Lost || state == State::Demo ? ink(0xffcf86) : ink(0xf4f7fa);
         const float r = 7.f * scale;
@@ -571,7 +581,7 @@ struct Visual::Impl {
     ComPtr<ID2D1HwndRenderTarget> target;
     RECT screen{}, normal{};
     UINT savedDpi{};
-    bool companion{}, retry{};
+    bool companion{}, retry{}, refreshPending{};
     Options opts;
     Frame frame;
 
@@ -582,7 +592,27 @@ struct Visual::Impl {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+        const bool palette = msg == WM_SETTINGCHANGE || msg == WM_SYSCOLORCHANGE ||
+            msg == WM_THEMECHANGED;
         if (!self->companion) {
+            // A layered window is never repainted by WM_PAINT. Refresh even
+            // when the stream is silent or a stationary DEMO marker is all
+            // that's visible. Defer until the DPI/position change completes.
+            if (hwnd == self->window && (palette || msg == WM_DPICHANGED)) {
+                if (!self->refreshPending)
+                    self->refreshPending = PostMessageW(hwnd, refreshDisplay, 0, 0) != 0;
+                return 0;
+            }
+            if (hwnd == self->window && msg == refreshDisplay) {
+                self->refreshPending = false;
+                self->drawOverlay(true);
+                self->refreshNotice();
+                return 0;
+            }
+            if (msg == WM_DISPLAYCHANGE && !self->window && hwnd == self->notice.layer.hwnd) {
+                self->notice.reset();
+                return 0;
+            }
             if (msg == WM_TIMER && wp == Notice::timer && hwnd == self->notice.layer.hwnd) {
                 // A queued timer from an earlier label must not dismiss its successor.
                 if (self->notice.deadline && GetTickCount64() + 16 >= self->notice.deadline) {
@@ -596,6 +626,9 @@ struct Visual::Impl {
             if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
             if (msg == WM_CLOSE) return 0;
             return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        if (palette) {
+            InvalidateRect(hwnd, nullptr, FALSE);
         }
         switch (msg) {
         case WM_CLOSE:
@@ -695,7 +728,7 @@ struct Visual::Impl {
             notice.cancel();
             return;
         }
-        if (!notice.message.empty()) {
+        if (!notice.message.empty() && !notice.deadline) {
             notice.deadline = GetTickCount64() + Notice::duration;
             if (!SetTimer(handle, Notice::timer, Notice::duration, nullptr)) {
                 notice.cancel();
@@ -804,7 +837,7 @@ struct Visual::Impl {
         savedDpi = 0;
         coverage = 0;
         frame = {};
-        retry = false;
+        retry = refreshPending = false;
     }
 };
 
@@ -853,7 +886,7 @@ void Visual::show(HWND owner, RECT screenBounds, bool companion, const Options& 
     if (!v.window) return;
     if (companion) {
         const auto r = restore(v.screen, GetDpiForWindow(v.window), opts.style == 2);
-        const BOOL dark = TRUE;
+        const BOOL dark = !contrastTheme();
         DwmSetWindowAttribute(v.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
         if (owner) {
             const auto icon = SendMessageW(owner, WM_GETICON, ICON_SMALL, 0);
@@ -880,7 +913,8 @@ void Visual::update(const Frame& frame, const Options& opts, int coverage) {
         v.updateNotice(frame, opts.indicator);
     }
     const bool redraw = v.retry || !sameOptions(opts, v.opts);
-    const bool same = frame.running == v.frame.running && frame.channels == v.frame.channels &&
+    const bool same = frame.running == v.frame.running && frame.failed == v.frame.failed &&
+        frame.channels == v.frame.channels &&
         (!frame.running || (frame.level == v.frame.level && frame.accent == v.frame.accent));
     if (!redraw && same && v.frame.status == frame.status && v.frame.mask == frame.mask) return;
     v.frame = frame;

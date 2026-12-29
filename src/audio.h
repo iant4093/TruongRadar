@@ -20,6 +20,10 @@ std::vector<Device> devices();
 std::vector<App> apps();
 // A missing or ambiguous executable path requires another manual selection.
 std::optional<App> matchApp(const std::wstring& identity);
+struct CloseKernelHandle { void operator()(HANDLE h) const noexcept { CloseHandle(h); } };
+using AppHandle = std::unique_ptr<void, CloseKernelHandle>;
+// Check both the PID and its creation time before watching for exit.
+AppHandle watchApp(DWORD pid, ULONGLONG expectedCreation);
 std::optional<App> matchApp(const std::wstring& identity, const std::vector<App>& available);
 
 class Capture {

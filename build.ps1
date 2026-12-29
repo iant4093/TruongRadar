@@ -43,7 +43,9 @@ try {
         $env:TRUONGRADAR_TEST_DIR = Join-Path $PWD "$obj\test-settings"
         New-Item -ItemType Directory -Path $env:TRUONGRADAR_TEST_DIR -Force | Out-Null
         $shared = $objects | Where-Object { $_ -notmatch '\\main\.obj$' }
-        foreach ($testFile in Get-ChildItem -Path 'tests\*_tests.cpp') {
+        $tests = @(Get-ChildItem -Path 'tests\*_tests.cpp' -File)
+        if (!$tests.Count) { throw 'No native tests found.' }
+        foreach ($testFile in $tests) {
             $exe = Join-Path $obj ($testFile.BaseName + '.exe')
             & cl.exe @flags $testFile.FullName @shared "/Fe$exe" /link /MANIFEST:EMBED /MANIFESTINPUT:assets\app.manifest @link
             if ($LASTEXITCODE) { throw "Build failed for $exe" }

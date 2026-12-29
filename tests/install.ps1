@@ -2,10 +2,14 @@
 # Run after installer/package.ps1. Both architectures test the extracted ZIP.
 # x64 also performs an isolated install, repair and uninstall.
 [CmdletBinding()]
-param([ValidateSet('x64','arm64')][string]$Arch = 'x64')
+param(
+    [ValidateSet('x64','arm64')][string]$Arch = 'x64',
+    [switch]$TestUpgrade
+)
 
 $ErrorActionPreference = 'Stop'
 $Arch = $Arch.ToLowerInvariant()
+if ($TestUpgrade -and $Arch -ne 'x64') { throw 'Only x64 has a Windows installer.' }
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'dist'
 $setup = Join-Path $dist 'TruongRadar-Windows-Setup.exe'
@@ -58,19 +62,48 @@ try {
         Write-Host 'Verified ARM64 checksum, ZIP contents and startup.'
         return
     }
+    # The installer must preserve preferences and any user-owned files.
+    $settings = Join-Path $env:TRUONGRADAR_TEST_DIR 'settings.json'
+    Set-Content -LiteralPath $settings -Value '{"version":1,"profiles":[{"name":"Keep this profile"}]}'
+    $originalSettings = (Get-FileHash -LiteralPath $settings).Hash
+    $personalFile = Join-Path $install 'keep.txt'
     try {
+        if ($TestUpgrade) {
+            # This known release supports /UNREGISTERED. Never run an
+            # arbitrary historical installer on the developer's account.
+            $previous = Join-Path $sandbox 'TruongRadar-0.2.0.exe'
+            $url = 'https://github.com/iant4093/TruongRadar/releases/download/v0.2.0/TruongRadar-Windows-Setup.exe'
+            Invoke-WebRequest -Uri $url -OutFile $previous -MaximumRetryCount 2
+            if ((Get-FileHash -LiteralPath $previous).Hash -ne 'bad26489935cce96c855b6f603c76a9783ba9c35d406e1a4fdfa916a32572c92') {
+                throw 'Previous installer SHA-256 mismatch.'
+            }
+            Invoke-SetupProcess $previous $options
+            $old = Get-Item -LiteralPath (Join-Path $install 'TruongRadar.exe')
+            if ($old.VersionInfo.FileVersion -ne '0.2.0') { throw 'Unexpected starting version.' }
+            Set-Content -LiteralPath $personalFile -Value 'Preserve this file'
+        }
         Invoke-SetupProcess $setup $options
         Test-Payload $install
         Remove-Item -LiteralPath (Join-Path $install 'LICENSE')
         Invoke-SetupProcess $setup $options
         Test-Payload $install
-        if (!(Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw 'Missing uninstaller.' }
+        if (!(Test-Path -LiteralPath $uninstaller -PathType Leaf) -or
+            @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe').Count -ne 1) {
+            throw 'Expected exactly one uninstaller after repair.'
+        }
     } finally {
         if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
             Invoke-SetupProcess $uninstaller $silent
         }
     }
-    if (Test-Path -LiteralPath $install) { throw 'Uninstall left files behind.' }
+    if ((Get-FileHash -LiteralPath $settings).Hash -ne $originalSettings) { throw 'Test preferences changed.' }
+    if ($TestUpgrade) {
+        if ((Get-Content -LiteralPath $personalFile) -ne 'Preserve this file' -or
+            @(Get-ChildItem -LiteralPath $install -Force).Count -ne 1) {
+            throw 'Expected only the user-owned file after uninstall.'
+        }
+        Write-Host 'Verified in-place upgrade from 0.2.0 and preservation of user files.'
+    } elseif (Test-Path -LiteralPath $install) { throw 'Uninstall left files behind.' }
     Write-Host 'Verified checksums, ZIP startup, isolated install, startup, repair and removal.'
 } finally {
     $env:TRUONGRADAR_TEST_DIR = $previousTestDir

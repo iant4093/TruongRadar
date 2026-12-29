@@ -3,6 +3,7 @@
 
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
+#include <initguid.h>
 #include <audiopolicy.h>
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -35,8 +36,7 @@ struct Apartment {
     bool ready() const { return SUCCEEDED(result) || result == RPC_E_CHANGED_MODE; }
 };
 
-struct CloseHandleOnExit { void operator()(HANDLE h) const { CloseHandle(h); } };
-using Handle = std::unique_ptr<void, CloseHandleOnExit>;
+using Handle = std::unique_ptr<void, CloseKernelHandle>;
 struct FreeOnExit { void operator()(void* p) const { CoTaskMemFree(p); } };
 
 ComPtr<IMMDeviceEnumerator> enumerator() {
@@ -132,7 +132,7 @@ public:
     }
 };
 
-HRESULT activateApp(DWORD pid, HANDLE stop, ComPtr<IAudioClient>& client) {
+HRESULT activateApp(DWORD pid, HANDLE process, HANDLE stop, ComPtr<IAudioClient>& client) {
     auto callback = Make<Activation>();
     if (!callback || !callback->complete) return E_OUTOFMEMORY;
     callback->params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
@@ -143,8 +143,8 @@ HRESULT activateApp(DWORD pid, HANDLE stop, ComPtr<IAudioClient>& client) {
     HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
         __uuidof(IAudioClient), &callback->blob, callback.Get(), &operation);
     if (FAILED(hr)) return hr;
-    HANDLE waits[]{stop, callback->complete.get()};
-    if (WaitForMultipleObjects(2, waits, FALSE, 6000) != WAIT_OBJECT_0 + 1) return E_ABORT;
+    HANDLE waits[]{stop, process, callback->complete.get()};
+    if (WaitForMultipleObjects(3, waits, FALSE, 6000) != WAIT_OBJECT_0 + 2) return E_ABORT;
     ComPtr<IUnknown> unknown;
     HRESULT result = E_FAIL;
     hr = operation->GetActivateResult(&result, &unknown);
@@ -153,31 +153,44 @@ HRESULT activateApp(DWORD pid, HANDLE stop, ComPtr<IAudioClient>& client) {
     return unknown ? unknown.As(&client) : E_NOINTERFACE;
 }
 
-class DefaultChange final : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IMMNotificationClient> {
+class OutputChange final : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IMMNotificationClient> {
+    const std::wstring pinned;
+    void notifyPinned(LPCWSTR id) {
+        if (!pinned.empty() && id && CompareStringOrdinal(id, -1, pinned.c_str(), -1, TRUE) == CSTR_EQUAL)
+            SetEvent(changed.get());
+    }
 public:
+    explicit OutputChange(const std::wstring& id) : pinned(id) {}
     Handle changed{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
-        if (flow == eRender && role == eConsole) SetEvent(changed.get());
+        if (pinned.empty() && flow == eRender && role == eConsole) SetEvent(changed.get());
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR id, DWORD state) override {
+        if (state != DEVICE_STATE_ACTIVE) notifyPinned(id);
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, PROPERTYKEY) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR id) override { notifyPinned(id); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR id, PROPERTYKEY key) override {
+        if (key == PKEY_AudioEngine_DeviceFormat || key == PKEY_AudioEndpoint_PhysicalSpeakers)
+            notifyPinned(id);
+        return S_OK;
+    }
 };
 
-struct WatchDefault {
+struct WatchOutput {
     ComPtr<IMMDeviceEnumerator> devices;
-    ComPtr<DefaultChange> callback;
+    ComPtr<OutputChange> callback;
 
-    bool subscribe(IMMDeviceEnumerator* source) {
-        callback = Make<DefaultChange>();
+    bool subscribe(IMMDeviceEnumerator* source, const std::wstring& id) {
+        callback = Make<OutputChange>(id);
         if (!callback || !callback->changed ||
             FAILED(source->RegisterEndpointNotificationCallback(callback.Get()))) return false;
         devices = source;
         return true;
     }
-    ~WatchDefault() {
+    ~WatchOutput() {
         if (devices) devices->UnregisterEndpointNotificationCallback(callback.Get());
     }
 };
@@ -193,6 +206,13 @@ const wchar_t* errorText(HRESULT hr, bool app) {
 }
 
 } // namespace
+
+AppHandle watchApp(DWORD pid, ULONGLONG expectedCreation) {
+    if (!pid || !expectedCreation) return {};
+    AppHandle process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!process || expectedCreation != creationTime(process.get())) return {};
+    return process;
+}
 
 std::vector<Device> devices() {
     std::vector<Device> list;
@@ -235,8 +255,8 @@ std::vector<App> apps() {
                 || FAILED(session->GetState(&activity)) || activity == AudioSessionStateExpired
                 || session2->GetProcessId(&pid) != S_OK || !pid || pid == GetCurrentProcessId()
                 || seen.contains(pid)) continue;
-            Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-            if (!process) continue;
+            Handle process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+            if (!process || WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) continue;
             const auto creation = creationTime(process.get());
             wchar_t path[32768]{};
             DWORD size = static_cast<DWORD>(std::size(path));
@@ -285,7 +305,9 @@ struct Capture::State {
         std::lock_guard guard(lock);
         pending = {};
         updated = audible = pendingSince = 0;
+        const ULONGLONG nextStream = snapshot.streamId + 1;
         snapshot = {};
+        snapshot.streamId = nextStream;
         snapshot.status = text;
         snapshot.failed = terminal;
         if (format) {
@@ -321,7 +343,7 @@ struct Capture::State {
         if (now - updated > 80) {
             result.level = {};
             result.accent = {};
-        } else {
+        } else if (now - pendingSince <= 80) {
             for (size_t i = 0; i < result.level.size(); ++i) {
                 result.level[i] = std::max(result.level[i], pending.level[i]);
                 result.accent[i] = std::max(result.accent[i], pending.accent[i]);
@@ -337,11 +359,9 @@ struct Capture::State {
         return result;
     }
 
-    HRESULT stream(IAudioClient* client, const Format& format, HANDLE change, HANDLE process) {
-        Handle ready(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-        if (!ready) return E_OUTOFMEMORY;
+    HRESULT stream(IAudioClient* client, const Format& format, HANDLE ready, HANDLE change, HANDLE process) {
         ComPtr<IAudioCaptureClient> capture;
-        HRESULT hr = client->SetEventHandle(ready.get());
+        HRESULT hr = client->SetEventHandle(ready);
         if (FAILED(hr)) return hr;
         hr = client->GetService(IID_PPV_ARGS(&capture));
         if (FAILED(hr)) return hr;
@@ -349,27 +369,29 @@ struct Capture::State {
         audio::Cues current;
         LARGE_INTEGER frequency{};
         QueryPerformanceFrequency(&frequency);
-        HANDLE waits[]{cancel.get(), process ? process : change, ready.get()};
-        const DWORD count = waits[1] ? 3 : 2;
-        if (count == 2) waits[1] = ready.get();
+        HANDLE waits[]{cancel.get(), process ? process : change, ready};
         // The process can exit while asynchronous loopback activation is pending.
         if (process && WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return E_ABORT;
         hr = client->Start();
         if (FAILED(hr)) return hr;
         status(L"Live", &format);
         while (SUCCEEDED(hr)) {
-            const DWORD result = WaitForMultipleObjects(count, waits, FALSE, 100);
+            const DWORD result = WaitForMultipleObjects(3, waits, FALSE, 100);
             if (result == WAIT_OBJECT_0) break;
             if (result == WAIT_TIMEOUT) {
                 // An idle endpoint can stop sending packets. Probe for device
                 // invalidation too, as unplugging a pinned output can look idle.
-                analyzer.reset();
                 UINT32 next = 0;
                 hr = capture->GetNextPacketSize(&next);
-                continue;
+                if (FAILED(hr) || !next) {
+                    analyzer.reset();
+                    continue;
+                }
+                // An event can be delayed or missed. Drain queued data now
+                // instead of leaving the same packet pending on every timeout.
             }
             if (result == WAIT_FAILED) { hr = E_FAIL; break; }
-            if (result == WAIT_OBJECT_0 + 1 && count == 3) {
+            if (result == WAIT_OBJECT_0 + 1) {
                 hr = AUDCLNT_E_DEVICE_INVALIDATED;
                 break;
             }
@@ -391,6 +413,7 @@ struct Capture::State {
                 if (stale || (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) {
                     analyzer.reset();
                     std::lock_guard guard(lock);
+                    ++snapshot.discontinuities;
                     snapshot.level = snapshot.accent = {};
                     pending = {};
                     updated = audible = pendingSince = 0;
@@ -423,7 +446,10 @@ struct Capture::State {
     }
 
     HRESULT open(const std::wstring& id, DWORD pid, HANDLE process) {
-        WatchDefault watch;
+        WatchOutput watch;
+        // The event passed to WASAPI must outlive the audio client.
+        Handle ready(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (!ready) return E_OUTOFMEMORY;
         ComPtr<IAudioClient> client;
         Format format;
         constexpr DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
@@ -432,13 +458,13 @@ struct Capture::State {
             // This virtual client can lack GetMixFormat. Ask explicitly for
             // stereo and never substitute the default output on failure.
             WAVEFORMATEX stereo{WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 384000, 8, 32, 0};
-            hr = activateApp(pid, cancel.get(), client);
+            hr = activateApp(pid, process, cancel.get(), client);
             if (FAILED(hr)) return hr;
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
                                     0, 0, &stereo, nullptr);
             if (hr == AUDCLNT_E_UNSUPPORTED_FORMAT || hr == E_INVALIDARG) {
                 client.Reset();
-                hr = activateApp(pid, cancel.get(), client);
+                hr = activateApp(pid, process, cancel.get(), client);
                 if (FAILED(hr)) return hr;
                 stereo = {WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0};
                 hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -449,15 +475,22 @@ struct Capture::State {
         } else {
             auto endpoints = enumerator();
             if (!endpoints) return AUDCLNT_E_SERVICE_NOT_RUNNING;
-            if (id.empty() && !watch.subscribe(endpoints.Get())) return E_FAIL;
             ComPtr<IMMDevice> device;
+            if (!watch.subscribe(endpoints.Get(), id)) return E_FAIL;
             hr = id.empty() ? endpoints->GetDefaultAudioEndpoint(eRender, eConsole, &device)
                             : endpoints->GetDevice(id.c_str(), &device);
             if (FAILED(hr)) return hr;
+            DWORD deviceState = 0;
+            hr = device->GetState(&deviceState);
+            if (FAILED(hr)) return hr;
+            if (deviceState != DEVICE_STATE_ACTIVE) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
             ComPtr<IMMEndpoint> endpoint;
             EDataFlow flow{};
-            if (FAILED(device.As(&endpoint)) || FAILED(endpoint->GetDataFlow(&flow)) ||
-                flow != eRender) return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+            hr = device.As(&endpoint);
+            if (FAILED(hr)) return hr;
+            hr = endpoint->GetDataFlow(&flow);
+            if (FAILED(hr)) return hr;
+            if (flow != eRender) return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
             hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client);
             if (FAILED(hr)) return hr;
             WAVEFORMATEX* raw = nullptr;
@@ -468,7 +501,8 @@ struct Capture::State {
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, mix.get(), nullptr);
             if (FAILED(hr)) return hr;
         }
-        return stream(client.Get(), format, watch.callback ? watch.callback->changed.get() : nullptr, process);
+        return stream(client.Get(), format, ready.get(),
+                      watch.callback ? watch.callback->changed.get() : nullptr, process);
     }
 
     void run(const std::wstring& id, DWORD pid, ULONGLONG expected) {
@@ -476,9 +510,8 @@ struct Capture::State {
         if (!com.ready()) return fail(L"Windows audio unavailable");
         Handle process;
         if (pid) {
-            process.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-            if (!process || expected != creationTime(process.get()))
-                return fail(L"App unavailable. Refresh the app list.");
+            process=watchApp(pid, expected);
+            if (!process) return fail(L"App unavailable. Refresh the app list.");
         }
         while (WaitForSingleObject(cancel.get(), 0) == WAIT_TIMEOUT) {
             if (process && WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT)
@@ -507,6 +540,8 @@ void Capture::start(std::wstring deviceId, DWORD pid, ULONGLONG expected) {
     stop();
     if ((pid == 0) != (expected == 0))
         return state->fail(L"App unavailable. Refresh the app list.");
+    if (!pid && deviceId.find(L'\0') != std::wstring::npos)
+        return state->fail(L"Choose a Windows playback output");
     if (!state->cancel || !ResetEvent(state->cancel.get())) return state->fail(L"Audio unavailable");
     state->status(L"Connecting…");
     try {

@@ -3,6 +3,7 @@
 [Setup]
 AppId=IanTruong.TruongRadar
 AppName=TruongRadar
+AppMutex={code:InstalledAppMutex}
 AppVersion={#AppVersion}
 VersionInfoVersion={#AppVersion}.0
 VersionInfoDescription=TruongRadar for Windows
@@ -30,6 +31,10 @@ Compression=lzma2
 SolidCompression=yes
 RestartApplications=no
 
+[Messages]
+SetupAppRunningError=%1 is still running.%n%nChoose Quit from its system tray menu, then select OK to continue installing.
+UninstallAppRunningError=%1 is still running.%n%nChoose Quit from its system tray menu, then select OK to continue uninstalling.
+
 [Tasks]
 Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked; Check: not Unregistered
 
@@ -51,6 +56,16 @@ Filename: "{app}\TruongRadar.exe"; Description: "Open TruongRadar"; Flags: nowai
 function Unregistered: Boolean;
 begin
   Result := ExpandConstant('{param:UNREGISTERED|0}') = '1';
+end;
+
+// Inno Setup saves this expanded value for the uninstaller as well.
+// A separate, unregistered test copy never needs the running app to quit.
+function InstalledAppMutex(Param: String): String;
+begin
+  if Unregistered then
+    Result := ''
+  else
+    Result := 'Local\TruongRadar.App';
 end;
 
 function InitializeSetup: Boolean;

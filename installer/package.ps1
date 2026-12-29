@@ -22,6 +22,9 @@ $version = '{0}.{1}.{2}' -f $info.FileMajorPart, $info.FileMinorPart, $info.File
 if ($version -eq '0.0.0' -or $info.FilePrivatePart -ne 0) {
     throw 'Expected a versioned TruongRadar.exe (major.minor.patch.0). Run build.ps1 before packaging.'
 }
+if ($info.FileVersion -ne $version -or $info.ProductVersion -ne $version) {
+    throw "Windows file and product version strings must match $version."
+}
 
 function New-X64Installer {
     # The official Inno Setup release supports /PORTABLE=1. Verify its pinned

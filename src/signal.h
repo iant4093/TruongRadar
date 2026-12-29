@@ -11,6 +11,17 @@ inline bool mappable(const Frame& f) {
     return f.channels > 2 && std::popcount(f.mask) == f.channels && !(f.mask & ~0x73fu);
 }
 
+// The stereo controls on a multichannel output expect front left and front
+// right. A side-only stereo pair needs no conversion or surround controls.
+inline bool checkableLayout(const Frame& f) {
+    return mappable(f) && ((f.mask & 3) == 3 || (f.channels == 2 && f.mask == 0x600));
+}
+
+inline bool sameStream(const Frame& a, const Frame& b) {
+    return a.running && b.running && !a.failed && !b.failed && a.streamId == b.streamId &&
+           a.channels == b.channels && a.mask == b.mask;
+}
+
 // Coverage 0 is conservative on multi-channel endpoints until the player
 // explicitly opts into the actual speaker map. Never infer bearings from stereo.
 inline void applyCoverage(Frame& f, int coverage) {
@@ -34,9 +45,13 @@ struct Envelope {
     Frame last;
     uint64_t time = 0;
     Frame update(Frame f, const Profile& p, uint64_t now) {
-        if (!f.running) { *this = {}; return f; }
+        if (!f.running || f.failed) {
+            *this = {};
+            f.level = f.accent = {};
+            return f;
+        }
         applyCoverage(f, p.coverage);
-        const bool same = last.running && f.channels == last.channels && f.mask == last.mask;
+        const bool same = sameStream(last, f) && f.discontinuities == last.discontinuities;
         const float decay = same && p.trail ? float(now - time) / p.trail : 1.f;
         for (size_t i = 0; i != f.level.size(); ++i) {
             f.level[i] = std::clamp(std::max(f.level[i] * p.gain / 100.f, last.level[i] - decay), 0.f, 1.f);
@@ -62,7 +77,9 @@ inline Frame example(uint64_t ms, int preset) {
         f.channels = 2; f.mask = 3;
         f.level[ms / 1200 % 2 ? 3 : 7] = .83f;
     } else if (preset == 2) {
-        f.level[(ms / 720) % 8] = .9f;
+        // Standard 7.1 has rear left and right but no rear-center speaker.
+        constexpr std::array<size_t, 7> sweep{0, 1, 2, 3, 4, 6, 7};
+        f.level[sweep[(ms / 720) % sweep.size()]] = .9f;
     } else {
         f.channels = 2; f.mask = 3;
         f.level[3] = .8f;

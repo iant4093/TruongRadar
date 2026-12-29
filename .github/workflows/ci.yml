@@ -17,11 +17,15 @@ on:
       version:
         description: Release tag matching the Windows app version
         type: string
-        default: v0.2.0
+        default: v0.2.1
       prerelease:
         description: Mark as a preview for testing
         type: boolean
         default: true
+      test_upgrade:
+        description: Also test an isolated x64 upgrade from the published v0.2.0 installer
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -71,7 +75,9 @@ jobs:
       - name: Package ZIP and x64 installer
         run: ./installer/package.ps1 -Arch $env:TARGET_ARCH
       - name: Verify packages and launch native app
-        run: ./tests/install.ps1 -Arch $env:TARGET_ARCH
+        env:
+          TEST_UPGRADE: ${{ matrix.arch == 'x64' && inputs.test_upgrade }}
+        run: ./tests/install.ps1 -Arch $env:TARGET_ARCH -TestUpgrade:($env:TEST_UPGRADE -eq 'true')
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-${{ matrix.arch }}
@@ -109,7 +115,10 @@ jobs:
           cp windows-x64/TruongRadar-Windows-Setup.exe windows-x64/TruongRadar-Windows-x64.zip \
             windows-arm64/TruongRadar-Windows-arm64.zip .
           cat windows-x64/SHA256SUMS windows-arm64/SHA256SUMS > SHA256SUMS
-          sha256sum --strict --check SHA256SUMS
+          # Require one matching entry for each expected download. Checking
+          # only listed files would silently accept an incomplete manifest.
+          diff -u SHA256SUMS <(sha256sum TruongRadar-Windows-Setup.exe \
+            TruongRadar-Windows-x64.zip TruongRadar-Windows-arm64.zip)
           refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
           if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
             echo "::error::Tag $TAG already exists."

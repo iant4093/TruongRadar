@@ -27,7 +27,7 @@ enum Id {
     Demo, DemoPlay, Theme, Speed, Shortcut, Login, Tray, NewProfile, DuplicateProfile,
     RenameProfile, RemoveProfile, Reset, ResetStyle, Releases, Repo, Exit, Open, DemoOut,
     BackToRadar, ProfileName, Version, ProfileSave, CancelEdit, SoundPanel, Placement,
-    GuideBack, Notes, ControlStatus
+    GuideBack, Notes, ControlStatus, SettingsFolder
 };
 enum class Role { Button, Primary, Nav, Selected, Value, Link, Subtle, Danger };
 struct Element {
@@ -35,7 +35,18 @@ struct Element {
     RECT rect{};
     Role role{};
 };
-struct ScreenInfo { RECT rect{}; wstring id, title; bool primary = false; };
+struct ScreenInfo { RECT rect{}; wstring id, title; bool primary = false; wstring systemName{}; };
+
+inline wstring displayIdentity(const wchar_t* gdiName) {
+    // Windows can reassign a display number after a dock or cable change.
+    // Prefer its monitor interface path. Some virtual screens expose only GDI.
+    DISPLAY_DEVICEW device{sizeof device};
+    for (DWORD i=0; EnumDisplayDevicesW(gdiName,i,&device,EDD_GET_DEVICE_INTERFACE_NAME); ++i) {
+        if ((device.StateFlags & DISPLAY_DEVICE_ACTIVE) && device.DeviceID[0]) return device.DeviceID;
+        device={sizeof device};
+    }
+    return gdiName;
+}
 
 inline vector<ScreenInfo> monitors() {
     vector<ScreenInfo> result;
@@ -46,15 +57,18 @@ inline vector<ScreenInfo> monitors() {
         if (GetMonitorInfoW(m,&info)) {
             const bool primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
             const auto r = info.rcMonitor;
-            const wstring label = (primary ? L"Main" : L"Display " + to_wstring(list.size() + 1)) +
-                L" · " + to_wstring(r.right-r.left) + L" × " + to_wstring(r.bottom-r.top);
-            list.push_back({r, info.szDevice, label, primary});
+            list.push_back({r, displayIdentity(info.szDevice), {}, primary, info.szDevice});
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&result));
     std::stable_sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
         return a.primary && !b.primary;
     });
+    for (size_t i=0; i<result.size(); ++i) {
+        auto& d = result[i];
+        d.title = (d.primary ? L"Main" : L"Display " + to_wstring(i + 1)) +
+            L" · " + to_wstring(d.rect.right-d.rect.left) + L" × " + to_wstring(d.rect.bottom-d.rect.top);
+    }
     return result;
 }
 
@@ -109,6 +123,7 @@ public:
     int dpi=96;
     int screenW=1024,screenH=655;
     std::map<int, Element> elements;
+    HWND lastTabStop{};
     std::map<std::pair<int,int>,HFONT> fonts;
     Microsoft::WRL::ComPtr<IAccPropServices> accessibility;
     void describe(int id, const wstring& description) {
@@ -165,7 +180,10 @@ public:
         } else if (msg==WM_MOUSELEAVE) {
             if (s->hover==GetDlgCtrlID(h)) s->hover=0;
             InvalidateRect(h,nullptr,FALSE);
-        } else if (msg==WM_NCDESTROY) RemoveWindowSubclass(h,hoverProc,1);
+        } else if (msg==WM_NCDESTROY) {
+            if (s->hover==GetDlgCtrlID(h)) s->hover=0;
+            RemoveWindowSubclass(h,hoverProc,1);
+        }
         return DefSubclassProc(h,msg,w,l);
     }
     void drawButton(const DRAWITEMSTRUCT& di) {
@@ -182,6 +200,7 @@ public:
         auto color=pal.btn;
         if (nav) {
             color=e.role==Role::Selected ? pal.btn : bg;
+            if (e.role==Role::Selected && pal.high) {color=pal.action; ink=pal.paper;}
             if (e.role==Role::Nav) ink=pal.dim;
         }
         if (e.role==Role::Link) {color=bg; ink=pal.accent;}
@@ -198,7 +217,7 @@ public:
         }
         if (nav) {
             RECT icon=r; icon.left+=px(12); icon.right=icon.left+px(24);
-            text(dc,e.icon,icon,e.role==Role::Selected?pal.accent:ink,17,1,DT_CENTER);
+            text(dc,e.icon,icon,e.role==Role::Selected&&!pal.high?pal.accent:ink,17,1,DT_CENTER);
             r.left+=px(46); text(dc,e.text,r,ink,15,e.role==Role::Selected?600:400);
         } else if (e.role==Role::Value) {
             RECT label=r, val=r, arrow=r;
@@ -218,6 +237,15 @@ public:
             text(dc,e.text,r,ink,14,600,DT_CENTER);
         }
     }
+    void placeControl(HWND control, RECT r) {
+        // Dialog keyboard navigation follows sibling order. Reused controls
+        // must stay in reading order after page and layout changes.
+        if (!control) return;
+        const UINT keep=GetWindow(control,GW_HWNDPREV)==lastTabStop?SWP_NOZORDER:0;
+        SetWindowPos(control,lastTabStop,r.left,r.top,r.right-r.left,r.bottom-r.top,
+                     keep|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        lastTabStop=control;
+    }
     void button(int id, RECT r, wstring name, Role role=Role::Button, wstring value={}, wstring glyph={}) {
         wstring access=name+(value.empty()?L"":(name.empty()?L"":L", ")+value);
         if (id==ProfilePick && name.empty()) access=L"Profile, "+value;
@@ -229,7 +257,7 @@ public:
             SetWindowSubclass(b,hoverProc,1,reinterpret_cast<DWORD_PTR>(this));
         } else SetWindowTextW(b,access.c_str());
         elements[id]={name,value,glyph,r,role};
-        SetWindowPos(b,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        placeControl(b,r);
         InvalidateRect(b,nullptr,FALSE);
     }
 };

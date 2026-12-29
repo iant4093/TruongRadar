@@ -62,7 +62,9 @@ inline int sector(unsigned channels, uint32_t mask, unsigned channel) noexcept {
         if (mask == 0 || mask == 3 || mask == 0x600) return channel == 0 ? 7 : 3;
         return 8;
     }
-    if (std::popcount(mask) != static_cast<int>(channels)) return 8;
+    // An unsupported position invalidates the layout as a whole. Keep the
+    // analyzer consistent with the display and the channel check.
+    if ((mask & ~0x73fu) || std::popcount(mask) != static_cast<int>(channels)) return 8;
     for (unsigned i = 0; i < channel; ++i) mask &= mask - 1;
     switch (mask & (0u - mask)) {
     case 0x001: return 0; // front left

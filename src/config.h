@@ -8,6 +8,7 @@ struct Profile {
     Options view;
     int mode = 0, gain = 100, trail = 180, destination = 0, coverage = 0;
     bool application = true;
+    bool operator==(const Profile&) const = default;
 };
 
 struct Config {
@@ -15,6 +16,9 @@ struct Config {
     int active = 0, theme = 0, rate = 60, hotkey = 1, page = 0;
     int left = CW_USEDEFAULT, top = CW_USEDEFAULT;
     bool tray = true;
+    // Only for this session. Never replace settings this build failed to load.
+    bool readOnly = false;
+    bool operator==(const Config&) const = default;
     Profile& profile() { return profiles.at(active); }
 };
 

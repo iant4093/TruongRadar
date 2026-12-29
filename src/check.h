@@ -27,6 +27,7 @@ inline void makePulse(float* samples, unsigned rate, unsigned channels, DWORD ma
 }
 
 enum class Verdict { Passed, Weak, OtherChannels, SurroundFromStereo };
+inline constexpr float quietThreshold = .1f;
 
 inline Verdict score(std::array<float, 9> levels, int sector, bool control, bool both) {
     // The unfiltered scale spans 72 dB. Require a clear signal and about 14 dB
@@ -34,7 +35,9 @@ inline Verdict score(std::array<float, 9> levels, int sector, bool control, bool
     const float expected = both ? std::min(levels[0], levels[2]) : levels[sector];
     if (both) levels[0] = levels[2] = 0;
     else levels[sector] = 0;
-    if (control && *std::max_element(levels.begin() + 3, levels.begin() + 8) > .22f)
+    // Even a quieter rear cue can mislead the player. Use the same threshold
+    // as the pre-test silence check, independent of front-channel strength.
+    if (control && *std::max_element(levels.begin() + 3, levels.begin() + 8) > quietThreshold)
         return Verdict::SurroundFromStereo;
     if (expected < .22f) return Verdict::Weak;
     if (expected - *std::max_element(levels.begin(), levels.end()) < .2f)

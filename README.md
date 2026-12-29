@@ -6,12 +6,12 @@
 
 See when game audio gets louder on your left or right.
 
-[![Download Windows installer](https://img.shields.io/badge/Windows_installer-0A84FF?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.0/TruongRadar-Windows-Setup.exe)
-[![Download x64 ZIP](https://img.shields.io/badge/x64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.0/TruongRadar-Windows-x64.zip)
-[![Download ARM64 ZIP](https://img.shields.io/badge/ARM64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.0/TruongRadar-Windows-arm64.zip)
+[![Download Windows installer](https://img.shields.io/badge/Windows_installer-0A84FF?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.1/TruongRadar-Windows-Setup.exe)
+[![Download x64 ZIP](https://img.shields.io/badge/x64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.1/TruongRadar-Windows-x64.zip)
+[![Download ARM64 ZIP](https://img.shields.io/badge/ARM64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.1/TruongRadar-Windows-arm64.zip)
 
 [![CI](https://github.com/iant4093/TruongRadar/actions/workflows/ci.yml/badge.svg)](https://github.com/iant4093/TruongRadar/actions/workflows/ci.yml)
-![Windows preview](https://img.shields.io/badge/Windows_x64_%26_ARM64-v0.2.0_preview-555555)
+![Windows preview](https://img.shields.io/badge/Windows_x64_%26_ARM64-v0.2.1_preview-555555)
 
 </div>
 
@@ -46,7 +46,9 @@ TruongRadar is a free, open-source Windows app for Deaf and hard-of-hearing play
 
 Use **Windows 11 x64 or ARM64** for per-app capture. On Windows 10 22H2 x64, choose an **All apps** output. [Microsoft’s per-app audio API](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) requires build 20348 or later.
 
-On x64, run the installer for your Windows account. On either architecture, extract the matching ZIP and open `TruongRadar.exe`. This preview has no Windows publisher signature. Compare your download with `SHA256SUMS` on the [release page](https://github.com/iant4093/TruongRadar/releases/tag/v0.2.0). GitHub build attestations are included. Updates are manual.
+On x64, run the installer for your Windows account. On either architecture, extract the matching ZIP and open `TruongRadar.exe`. This preview has no Windows publisher signature. Compare your download with `SHA256SUMS` on the [release page](https://github.com/iant4093/TruongRadar/releases/tag/v0.2.1). GitHub build attestations are included.
+
+**Updating from v0.2.0** · Quit from the tray or press **Ctrl + Q** in TruongRadar, then run the new installer or replace your extracted copy. Existing profiles stay in place. You may need to select a pinned display once more. Choose **Automatic** if you want the radar to follow the main or secondary display when your setup changes.
 
 ## Try it by sight
 
@@ -60,12 +62,25 @@ On x64, run the installer for your Windows account. On either architecture, extr
 
 **Capture status.** A short overlay message shows connection changes. In **Appearance**, choose **Status always** to keep a visible indicator during quiet scenes.
 
+## Tune the cues
+
+| Goal | Setting |
+| --- | --- |
+| Keep a steady sound visible while highlighting a new one | Use **Balanced** under **Response**. |
+| Reduce the effect of background noise | Try **Quiet**. For a direct view of the ongoing levels, use **Continuous**. |
+| Make one side easier to notice | Choose **Appearance → Emphasis → Stronger left** or **Stronger right**. This only changes the visual outline. |
+| Keep brief sounds visible longer | Increase **Persistence**. Lower it if cues seem to linger. |
+| Move between pages using the keyboard | Press **Ctrl + 1** through **Ctrl + 5**. Use **Tab** to move between controls and **Enter** to select. |
+
 ## Troubleshooting
 
 | What you see | What to try |
 | --- | --- |
 | Game missing or no signal | Reopen the source list while the game plays audio. If needed, select its output. All apps on that device can trigger cues, including chat. |
 | Overlay missing | Focus the selected game. Try borderless or windowed mode, or choose **Separate window**. |
+| Choose display | The saved display is unavailable. Reconnect it or select a new destination on **Radar**. |
+| Quiet | Capture is connected. No recent sound crossed the detection threshold. |
+| Temporary settings | Open the settings folder from **Settings**. Keep a copy of `settings.json` before renaming it with TruongRadar closed. Reopen the app to start fresh. |
 | Misleading directions | If a mixer expands stereo to surround, use **Left and right**. For mono, use **Activity only**. |
 
 ## Privacy and game rules
@@ -93,5 +108,7 @@ pwsh -File ./tests/install.ps1
 ```
 
 On an ARM64 PC, add `-Arch arm64` to each command and use the Visual Studio ARM64 tools. Packaging writes the portable ZIP and checksums to `dist/`. The x64 build also verifies a pinned Inno Setup download and builds an installer. The installer test uses an isolated folder to check startup, repair and removal.
+
+On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v0.2.0 download and check that user files survive removal.
 
 TruongRadar is licensed under the [MIT License](LICENSE).

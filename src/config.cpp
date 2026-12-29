@@ -10,6 +10,7 @@ namespace radar {
 using namespace winrt::Windows::Data::Json;
 using namespace std;
 namespace fs = std::filesystem;
+constexpr size_t maxSettingsBytes = 262144;
 
 wstring dataFolder() {
     wchar_t test[4096]{};
@@ -45,6 +46,7 @@ static JsonObject writeProfile(const Profile& p) {
 }
 
 bool save(const Config& data) {
+    if (data.readOnly || data.profiles.empty() || data.profiles.size() > 32) return false;
     try {
         const fs::path dir = dataFolder();
         if (dir.empty()) return false;
@@ -59,6 +61,7 @@ bool save(const Config& data) {
         for (auto& p : data.profiles) profiles.Append(writeProfile(p));
         j.SetNamedValue(L"profiles", profiles);
         const auto text = winrt::to_string(j.Stringify());
+        if (text.size() > maxSettingsBytes) return false;
         const auto temp = dir / L"settings.tmp";
         ofstream output(temp, ios::binary | ios::trunc);
         output << text;
@@ -75,18 +78,27 @@ static int number(const JsonObject& obj, const wchar_t* key, int fallback, int l
 
 Config load() {
     Config c;
+    auto unavailable = [] {
+        Config defaults;
+        defaults.readOnly = true;
+        return defaults;
+    };
     try {
         const fs::path dir = dataFolder();
-        if (dir.empty()) return c;
+        if (dir.empty()) return unavailable();
         const auto file = dir / L"settings.json";
-        if (!fs::exists(file) || fs::file_size(file) > 262144) return c;
+        if (!fs::exists(file)) return c;
+        const auto size = fs::file_size(file);
+        if (!size || size > maxSettingsBytes) return unavailable();
         ifstream in(file, ios::binary);
-        string text((istreambuf_iterator<char>(in)), {});
+        string text(static_cast<size_t>(size), '\0');
+        if (!in.read(text.data(), static_cast<streamsize>(size)) || in.peek() != EOF)
+            return unavailable();
         const auto j = JsonObject::Parse(winrt::to_hstring(text));
-        if (j.GetNamedNumber(L"version", 0) != 1) return {};
+        if (j.GetNamedNumber(L"version", 0) != 1) return unavailable();
         c.profiles.clear();
         for (auto item : j.GetNamedArray(L"profiles")) {
-            if (c.profiles.size() == 32) break;
+            if (c.profiles.size() == 32) return unavailable();
             const auto o = item.GetObject();
             Profile p;
             p.name = o.GetNamedString(L"name", L"Default");
@@ -96,10 +108,16 @@ Config load() {
             p.monitor = o.GetNamedString(L"monitor", L"");
             p.companionMonitor = o.GetNamedString(L"companion", L"");
             p.application = o.GetNamedBoolean(L"appOnly", true);
+            // Following the default playback device is an explicit empty
+            // string. A missing or damaged pinned output is never consent.
+            if (!p.application && (!o.HasKey(L"device") ||
+                o.GetNamedValue(L"device").ValueType()!=JsonValueType::String ||
+                p.device.find(L'\0')!=wstring::npos)) return unavailable();
             p.mode = number(o, L"mode", 0, 0, 2); p.gain = number(o, L"gain", 100, 25, 250);
             p.trail = number(o, L"trail", 180, 0, 800);
             p.destination = number(o, L"destination", 0, 0, 2);
             p.coverage = number(o, L"coverage", 0, 0, 2);
+            if (p.application && p.coverage == 1) p.coverage = 0;
             auto& v = p.view;
             v.style = number(o, L"style", 0, 0, 2);
             v.radius = number(o, L"radius", 120, 40, 300);
@@ -113,7 +131,7 @@ Config load() {
             v.reduced = o.GetNamedBoolean(L"reduced", false);
             c.profiles.push_back(p);
         }
-        if (c.profiles.empty()) return {};
+        if (c.profiles.empty()) return unavailable();
         c.active = number(j, L"active", 0, 0, static_cast<int>(c.profiles.size() - 1));
         c.theme = number(j, L"theme", 0, 0, 9);
         c.rate = number(j, L"rate", 60, 30, 60)==30 ? 30 : 60;
@@ -122,7 +140,7 @@ Config load() {
         c.tray = j.GetNamedBoolean(L"tray", true);
         c.left = number(j, L"left", CW_USEDEFAULT, -65535, 65535);
         c.top = number(j, L"top", CW_USEDEFAULT, -65535, 65535);
-    } catch (...) { return {}; }
+    } catch (...) { return unavailable(); }
     return c;
 }
 

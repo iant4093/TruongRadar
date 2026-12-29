@@ -38,7 +38,29 @@ static void exercise(Controller& c) {
             assert(c.page == page);
             checkButtons(c);
         }
+        c.config.readOnly=true;
+        click(Settings);
+        assert(GetDlgItem(h,SettingsFolder) && !c.notice().empty());
+        checkButtons(c);
+        c.config.readOnly=false;
+        click(Settings);
+        assert(!GetDlgItem(h,SettingsFolder));
     }
+    click(Appearance);
+    c.p().view.style=1; c.layout();
+    assert(!GetDlgItem(h,Radius) && !GetDlgItem(h,Placement));
+    click(ResetStyle);
+    assert(GetDlgItem(h,Radius) && GetDlgItem(h,Placement));
+    auto follows=[&](int before,int after) {
+        assert(GetWindow(GetDlgItem(h,before),GW_HWNDNEXT)==GetDlgItem(h,after));
+    };
+    follows(Color,Radius); follows(Radius,Width);
+    click(Radar);
+    follows(DemoOut,SourcePick); follows(SourcePick,Destination);
+    c.p().destination=2; c.layout();
+    follows(Screen,Screen2); follows(Screen2,Style);
+    c.p().destination=0; c.layout();
+    follows(Screen,Style);
     click(Source);
     click(Guide);
     assert(c.guide && GetDlgItem(h, GuideBack));
@@ -46,6 +68,7 @@ static void exercise(Controller& c) {
     assert(!c.guide);
     click(Profiles);
     click(NewProfile);
+    follows(ProfileName,CancelEdit); follows(CancelEdit,ProfileSave);
     SetWindowTextW(c.input, L"  Test  ");
     click(ProfileSave);
     assert(!c.input && c.config.profiles.size()==2 && c.p().name==L"Test");
@@ -59,6 +82,26 @@ static void exercise(Controller& c) {
     click(ProfileSave);
     assert(c.config.profiles.size()==3 && c.p().name==L"Second");
     click(Radar);
+    const auto hardware=c.displays;
+    c.displays={{{0,0,1280,720},L"test",L"Test",true}};
+    c.p().monitor=L"removed";
+    c.p().companionMonitor=L"test";
+    assert(c.indexOf(L"removed",false)==-1 && c.indexOf(L"",true)==0);
+    assert(c.indexOf(L"TEST",false)==0);
+    click(Action);
+    assert(!c.live && !c.capture.frame().running && !c.note.empty());
+    click(DemoOut);
+    assert(!c.previewOut && !c.overlay.handle() && !c.note.empty());
+    assert(c.displayName(false)==L"Choose display");
+    c.p().destination=1;
+    assert(c.checkDisplays());
+    c.p().destination=2;
+    c.p().monitor=L"test"; c.p().companionMonitor=L"removed";
+    click(DemoOut);
+    assert(!c.previewOut && !c.overlay.handle() && !c.companion.handle());
+    c.displays=hardware;
+    c.p().monitor.clear(); c.p().companionMonitor.clear();
+    c.p().destination=0;
     click(DemoPlay);
     assert(c.playing && !c.live && !c.capture.frame().running);
     click(DemoPlay);
@@ -69,6 +112,16 @@ static void exercise(Controller& c) {
     click(DemoOut);
     assert(c.previewOut && c.overlay.handle() && c.companion.handle());
     assert(!c.capture.frame().running);
+    click(DemoPlay);
+    assert(c.previewOut && !c.playing && !KillTimer(h,Timer));
+    auto still=c.sample();
+    click(Appearance);
+    click(Contrast);
+    assert(c.sample().level==still.level && !c.playing && c.previewOut);
+    click(Radar);
+    click(DemoPlay);
+    assert(c.previewOut && c.playing && KillTimer(h,Timer));
+    c.timer();
     c.handle(WM_APP+7,0,0);
     assert(c.p().destination==2 && !c.companion.handle() && c.overlay.handle());
     click(DemoOut);
@@ -76,9 +129,30 @@ static void exercise(Controller& c) {
     // No process exists for this PID. No render stream may ever be opened.
     c.pid=0xffffffffu; c.selectedCreation=1; c.p().destination=0;
     click(Action);
-    assert(c.suspended && !c.capture.frame().running);
+    assert(!c.live && !c.hiddenApp && !c.capture.frame().running && !c.note.empty());
+    // A game can exit while all views are hidden and the capture worker is off.
+    auto eventName=L"Local\\TruongRadar.ExitTest."+std::to_wstring(GetCurrentProcessId());
+    AppHandle exitEvent(CreateEventW(nullptr,TRUE,FALSE,eventName.c_str()));
+    assert(exitEvent);
+    wchar_t path[32768]{};
+    assert(GetModuleFileNameW(nullptr,path,ARRAYSIZE(path)));
+    auto command=L"\""+std::wstring(path)+L"\" --exit-event "+eventName;
+    STARTUPINFOW startup{sizeof startup};
+    PROCESS_INFORMATION child{};
+    assert(CreateProcessW(path,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,
+                          nullptr,nullptr,&startup,&child));
+    CloseHandle(child.hThread);
+    AppHandle process(child.hProcess);
+    FILETIME created{},end{},kernel{},user{};
+    assert(GetProcessTimes(process.get(),&created,&end,&kernel,&user));
+    c.pid=child.dwProcessId;
+    c.selectedCreation=(ULONGLONG(created.dwHighDateTime)<<32)|created.dwLowDateTime;
+    assert(!watchApp(c.pid,c.selectedCreation+1));
     click(Action);
-    assert(!c.live && !c.suspended);
+    assert(c.live && c.suspended && c.hiddenApp && !c.capture.frame().running);
+    assert(SetEvent(exitEvent.get()) && WaitForSingleObject(process.get(),10000)==WAIT_OBJECT_0);
+    c.tick();
+    assert(!c.live && !c.suspended && !c.hiddenApp && !c.pid && !c.note.empty());
     // A display change or suspend must tear down all cues. Resuming must
     // never implicitly restore capture, including while using the demo.
     click(DemoOut);
@@ -98,9 +172,31 @@ static void exercise(Controller& c) {
     assert(c.p().view.style==0 && !c.p().view.indicator);
     assert(save(c.config));
     assert(load().profile().name==L"Second");
+    // A held file disallows atomic replacement. Unchanged commands must
+    // leave it alone, and a real change must retry once the lock is gone.
+    c.smoke=false;
+    c.persist();
+    assert(c.saved && !c.saveFailed);
+    auto pathToSettings=fs::path(dataFolder())/L"settings.json";
+    HANDLE lock=CreateFileW(pathToSettings.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,
+                            OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    assert(lock!=INVALID_HANDLE_VALUE);
+    c.persist();
+    assert(!c.saveFailed);
+    c.p().view.indicator=!c.p().view.indicator;
+    c.persist();
+    assert(c.saveFailed && !c.notice().empty());
+    CloseHandle(lock);
+    c.persist();
+    assert(!c.saveFailed && load()==c.config);
+    c.smoke=true;
 }
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
+    if (argc==3 && std::wstring(argv[1])==L"--exit-event") {
+        AppHandle event(OpenEventW(SYNCHRONIZE,FALSE,argv[2]));
+        return event && WaitForSingleObject(event.get(),15000)==WAIT_OBJECT_0 ? 0 : 1;
+    }
     if (FAILED(RoInitialize(RO_INIT_SINGLETHREADED))) return 1;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto dir=fs::temp_directory_path()/(L"TruongRadar-test-"+std::to_wstring(GetCurrentProcessId()));

@@ -1,6 +1,7 @@
 #include "check.h"
 #include "analysis.h"
 #include "audio.h"
+#include "signal.h"
 
 #include <audioclient.h>
 #include <commctrl.h>
@@ -72,12 +73,13 @@ struct Probe {
 
     // Exactly 200 ms, -36 dBFS peak, with 15 ms ramps. No repeated playback.
     // For the stereo control, -1 is center and -2 is distinct simultaneous tones.
-    bool play(int channel) {
+    bool play(int channel, HANDLE stop) {
         if (FAILED(client->Reset())) return false;
         BYTE* raw = nullptr;
         if (FAILED(render->GetBuffer(length, &raw))) return false;
         channelCheck::makePulse(reinterpret_cast<float*>(raw), rate, channels, mask, channel);
-        return SUCCEEDED(render->ReleaseBuffer(length, 0)) && SUCCEEDED(client->Start());
+        return SUCCEEDED(render->ReleaseBuffer(length, 0))
+            && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT && SUCCEEDED(client->Start());
     }
 };
 
@@ -126,13 +128,12 @@ struct Check {
         for (int i = 0; i < 100; ++i) {
             if (WaitForSingleObject(stop, 30) != WAIT_TIMEOUT) return;
             source = capture.frame();
-            if (source.running) break;
+            if (source.running || source.failed) break;
         }
         if (!source.running) return failed(L"Could not read the selected output. Check its connection.");
         const auto count = static_cast<unsigned>(source.channels);
         if (count < 2) return failed(L"This output has one channel. It can show activity only.");
-        if ((source.mask & 3) != 3 || (source.mask & ~0x73fu)
-            || std::popcount(source.mask) != source.channels) {
+        if (!checkableLayout(source)) {
             return failed(L"Windows did not report a supported speaker layout for this output.");
         }
         ComPtr<IAudioClient> info;
@@ -158,20 +159,20 @@ struct Check {
             const std::wstring name = control ? controls[c] : names[sector];
             report(L"Checking " + name,
                 L"Step " + std::to_wstring(i + 1) + L" of " + std::to_wstring(steps) +
-                L". Keep other apps quiet.\n\n" + results, static_cast<int>(i * 100 / steps), false);
+                L". Keep other apps quiet.\n\n" + results, 1 + static_cast<int>(i * 99 / steps), false);
             // Allow the heading to appear, then reject a contaminated baseline.
             if (WaitForSingleObject(stop, 240) != WAIT_TIMEOUT) return;
             capture.frame();
             if (WaitForSingleObject(stop, 80) != WAIT_TIMEOUT) return;
             const auto before = capture.frame();
-            if (!before.running || before.channels != source.channels || before.mask != source.mask)
+            if (!sameStream(before, source))
                 return failed(L"The output changed during the check. Try again.");
-            if (*std::max_element(before.level.begin(), before.level.end()) > .1f)
+            if (*std::max_element(before.level.begin(), before.level.end()) > channelCheck::quietThreshold)
                 return failed(L"Other audio is active. Pause the game and other apps, then try again.");
 
             Probe& probe = control ? stereo : discrete;
             const int channel = control && c >= 2 ? 1 - static_cast<int>(c) : static_cast<int>(c);
-            if (!probe.play(channel)) return failed(L"Windows could not play this channel.");
+            if (!probe.play(channel, stop)) return failed(L"Windows could not play this channel.");
             audio::Cues peaks;
             const ULONGLONG deadline = GetTickCount64() + 300;
             do {
@@ -180,7 +181,7 @@ struct Check {
                     return;
                 }
                 const Frame frame = capture.frame();
-                if (!frame.running || frame.mask != source.mask || frame.channels != source.channels) {
+                if (!sameStream(frame, source)) {
                     probe.client->Stop();
                     return failed(L"The output changed during the check. Try again.");
                 }

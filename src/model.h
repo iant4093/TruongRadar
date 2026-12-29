@@ -13,6 +13,8 @@ struct Frame {
     bool running = false;
     std::wstring status;
     bool failed = false;
+    // Preserve stream boundaries even when the UI misses the transition frame.
+    ULONGLONG streamId{}, discontinuities{};
 };
 struct Options {
     int style = 0;
@@ -25,5 +27,6 @@ struct Options {
     bool reduced = false;
     int emphasis = 0;
     bool indicator = false;
+    bool operator==(const Options&) const = default;
 };
 }

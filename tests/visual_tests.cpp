@@ -117,6 +117,9 @@ void pixelTests() {
         check(loud > quiet && x < cx && std::abs(y - cy) < 2, "stereo stays lateral");
         frame.level[3] = .2f;
         check(bitmap.draw(frame, opts) > loud, "simultaneous quiet right cue");
+        frame.failed = true;
+        check(bitmap.draw(frame, opts) == 0, "failed capture clears stale cues despite running flag");
+        frame.failed = false;
         frame.running = false;
         check(bitmap.draw(frame, opts) == 0, "pause clears stale data");
         frame.running = true;
@@ -127,6 +130,18 @@ void pixelTests() {
         opts.x = -8192;
         opts.y = 8192;
         check(bitmap.draw(frame, opts) > 0, "clamp placement to visible area");
+        frame.level = {};
+        frame.level[7] = frame.accent[7] = 1;
+        opts.radius = 300;
+        opts.thickness = 30;
+        opts.emphasis = 1;
+        check(bitmap.draw(frame, opts) > 0, "extreme placement and maximum line width");
+        std::vector<DWORD> border;
+        for (int row = 0; row < height; ++row) border.push_back(bitmap.data[row * width]);
+        frame.level = {};
+        bitmap.draw(frame, opts);
+        for (int row = 0; row < height; ++row)
+            check(border[row] == bitmap.data[row * width], "wide cues keep an unclipped outline");
     }
     bitmap.data[0] = 0x123456;
     drawPreview(bitmap.dc, {10, 20, 220, 130}, {}, {});
@@ -282,6 +297,12 @@ void statusTests(HWND owner, RECT area) {
     next.status = L"Visual demo";
     overlay.update(next, opts);
     check(noticeContains(L"DEMO"), "label visual demo regardless of marker preference");
+    // Simulate a stale status surface. Theme/DPI notifications must repaint
+    // even a steady demo that has stopped providing updated audio frames.
+    SetWindowTextW(badge, L"stale");
+    SendMessageW(overlay.handle(), WM_SYSCOLORCHANGE, 0, 0);
+    pumpFor(20);
+    check(noticeContains(L"DEMO"), "steady overlay repaints on system color change");
     pumpFor(2100);
     check(noticeContains(L"DEMO"), "demo label remains after transient timeout");
     next.status = L"Live";
@@ -335,6 +356,9 @@ void windowTests() {
     const HWND pane = companion.handle();
     const auto style = GetWindowLongPtrW(pane, GWL_STYLE);
     check((style & WS_THICKFRAME) && (style & WS_CAPTION), "resizable companion");
+    ValidateRect(pane, nullptr);
+    SendMessageW(pane, WM_SETTINGCHANGE, SPI_SETHIGHCONTRAST, 0);
+    check(GetUpdateRect(pane, nullptr, FALSE) != 0, "companion repaints on contrast change");
     for (int i = 0; i < 3; ++i) {
         opts.style = i;
         companion.update(frame, opts);
