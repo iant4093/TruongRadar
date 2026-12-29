@@ -4,10 +4,10 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
-#include <dxgi.h>
 #include <shlobj.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -18,7 +18,6 @@
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "dwmapi.lib")
-#pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -40,21 +39,6 @@ bool contrastTheme() {
     HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW), 0, nullptr};
     return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) &&
         (contrast.dwFlags & HCF_HIGHCONTRASTON);
-}
-
-// A Direct2D window target can succeed with a software graphics adapter.
-// Prefer the cached CPU path there. If DXGI cannot tell, let Direct2D decide.
-bool hasGraphicsAdapter() {
-    ComPtr<IDXGIFactory1> factory;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return true;
-    for (UINT i=0; ; ++i) {
-        ComPtr<IDXGIAdapter1> adapter;
-        const HRESULT result=factory->EnumAdapters1(i,&adapter);
-        if (result==DXGI_ERROR_NOT_FOUND) return false;
-        DXGI_ADAPTER_DESC1 desc{};
-        if (FAILED(result) || FAILED(adapter->GetDesc1(&desc))) return true;
-        if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) return true;
-    }
 }
 
 float unit(float value) {
@@ -879,6 +863,7 @@ struct Visual::Impl {
     std::wstring caption;
     static constexpr size_t panelPixelLimit=1048576;
     bool softwarePanel{}, fallbackTarget{};
+    unsigned slowDraws{};
     RECT screen{}, normal{};
     UINT savedDpi{};
     bool companion{}, preview{}, retry{}, refreshPending{}, panelDeferred{};
@@ -1016,6 +1001,7 @@ struct Visual::Impl {
         glyphs.clear();
         caption.clear();
         softwarePanel=false;
+        slowDraws=0;
     }
 
     bool paintSoftwarePanel(HDC dc, const RECT& r, const Layout& box, View view) {
@@ -1082,6 +1068,14 @@ struct Visual::Impl {
             }
             return;
         }
+        // Some drivers accept an accelerated target but spend more CPU on
+        // these small panels than the direct bitmap path. Only switch after
+        // repeated slow submissions. Leave large targets to Direct2D.
+        if (target && slowDraws>=12) {
+            target.Reset();
+            backdrop.Reset();
+            softwarePanel=true;
+        }
         if (!target && !softwarePanel && graphics().factory) {
             fallbackTarget=false;
             auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_HARDWARE);
@@ -1090,13 +1084,11 @@ struct Visual::Impl {
             // monitor's refresh while the overlay is on another display.
             const auto windowProps = D2D1::HwndRenderTargetProperties(
                 hwnd, D2D1::SizeU(r.right, r.bottom), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
-            static const bool accelerated=hasGraphicsAdapter()
 #ifdef TRUONGRADAR_BENCHMARK
-                && !GetEnvironmentVariableW(L"TRUONGRADAR_BENCHMARK_BITMAP",nullptr,0)
+            softwarePanel=GetEnvironmentVariableW(L"TRUONGRADAR_BENCHMARK_BITMAP",nullptr,0)>0;
 #endif
-                ;
-            softwarePanel=!accelerated ||
-                FAILED(graphics().factory->CreateHwndRenderTarget(props,windowProps,&target));
+            if (!softwarePanel)
+                softwarePanel=FAILED(graphics().factory->CreateHwndRenderTarget(props,windowProps,&target));
         }
         if (softwarePanel) {
 #ifndef TRUONGRADAR_BENCHMARK
@@ -1119,12 +1111,26 @@ struct Visual::Impl {
         Canvas cv(target.Get());
         if (cv.brush) {
             prepareBackdrop(box);
+            const auto start=std::chrono::steady_clock::now();
             target->BeginDraw();
             scene(cv, box, frame, opts, view, backdrop.Get());
             if (SUCCEEDED(target->EndDraw())) {
                 // Consume the result for this presentation. A subsequent
                 // CheckWindowState then reports current occlusion.
-                target->CheckWindowState();
+                const auto state=target->CheckWindowState();
+                bool eligible=!fallbackTarget && box.w*box.h<=320000.f;
+#ifdef TRUONGRADAR_BENCHMARK
+                (void)state;
+                static const bool fixed=GetEnvironmentVariableW(L"TRUONGRADAR_BENCHMARK_FIXED",nullptr,0)>0;
+                eligible=eligible && !fixed;
+#else
+                eligible=eligible && !(state & D2D1_WINDOW_STATE_OCCLUDED);
+#endif
+                if (eligible) {
+                    const auto duration=std::chrono::steady_clock::now()-start;
+                    if (duration>std::chrono::microseconds(400)) ++slowDraws;
+                    else if (slowDraws) --slowDraws;
+                }
                 panelDeferred = false;
                 return;
             }

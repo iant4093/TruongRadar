@@ -69,7 +69,8 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.benchmark
         run: |
           $exe = "./build/$env:TARGET_ARCH/benchmark/performance.exe"
-          $rows = foreach ($path in 'Auto','Bitmap') {
+          $rows = foreach ($path in 'Auto','Fixed','Bitmap') {
+            if ($path -eq 'Fixed') { $env:TRUONGRADAR_BENCHMARK_FIXED = '1' }
             if ($path -eq 'Bitmap') { $env:TRUONGRADAR_BENCHMARK_BITMAP = '1' }
             $csv = & $exe 12 60 0 1 2 0 3 8 1080
             if ($LASTEXITCODE) { throw "Panel comparison failed" }
