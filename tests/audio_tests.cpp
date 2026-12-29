@@ -1,0 +1,246 @@
+#include "analysis.h"
+#include "audio.h"
+#include "check.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+
+using namespace radar;
+using namespace radar::audio;
+
+namespace {
+void check(bool condition, const char* reason) {
+    if (!condition) {
+        std::fprintf(stderr, "Audio check failed: %s\n", reason);
+        std::exit(1);
+    }
+}
+
+void sampleFormats() {
+    unsigned char data[]{0x00, 0x00, 0x00, 0x80};
+    check(readSample(data, Encoding::U8) == -1.f, "unsigned 8-bit PCM");
+    check(readSample(data + 2, Encoding::S16) == -1.f, "16-bit PCM");
+    check(readSample(data + 1, Encoding::S24) == -1.f, "packed 24-bit PCM");
+    check(readSample(data, Encoding::S32) == -1.f, "32-bit PCM");
+    data[3] = 0x40;
+    check(readSample(data + 1, Encoding::S24) == .5f, "positive 24-bit PCM");
+    float input = std::numeric_limits<float>::quiet_NaN();
+    check(readSample(reinterpret_cast<unsigned char*>(&input), Encoding::F32) == 0.f, "invalid float");
+    input = 1.9f;
+    check(readSample(reinterpret_cast<unsigned char*>(&input), Encoding::F32) == 1.f, "clipping");
+    const double value = -.375;
+    check(readSample(reinterpret_cast<const unsigned char*>(&value), Encoding::F64) == -.375f, "64-bit float");
+}
+
+void layout(unsigned rate, uint32_t mask, std::initializer_list<int> expected) {
+    const unsigned count = static_cast<unsigned>(expected.size());
+    unsigned channel = 0;
+    for (const int position : expected) {
+        Analyzer analyzer(rate, count, mask);
+        Cues out;
+        float data[32]{};
+        data[channel++] = .1f;
+        for (unsigned i = 0; i < rate / 40; ++i) analyzer.push(data, 0, out);
+        for (int i = 0; i < 9; ++i) {
+            if (i == position) check(std::abs(out.level[i] - (52.f / 72.f)) < .001f, "speaker level");
+            else check(!out.level[i] && !out.accent[i], "invented direction");
+        }
+        analyzer.reset();
+        float silence[32]{};
+        for (unsigned i = 0; i < rate / 100; ++i) analyzer.push(silence, 0, out);
+        for (size_t i = 0; i < 9; ++i)
+            check(!out.level[i] && !out.accent[i], "stale cue after discontinuity");
+    }
+}
+
+void dynamics() {
+    Analyzer analyzer(48000, 2, 3);
+    Cues out;
+    auto run = [&](float left, float right, int ms, int mode = 0) {
+        const float samples[]{left, right};
+        for (int i = 0; i < 48 * ms; ++i) analyzer.push(samples, mode, out);
+    };
+    run(.00001f, 0, 32);
+    check(!out.level[7] && !out.accent[7], "noise floor");
+    run(.1f, .1f, 200);
+    check(out.level[3] == out.level[7] && out.level[3] > 0 && !out.level[8], "centered stereo");
+    run(0, .5f, 1000);
+    check(!out.level[7] && out.level[3] > .8f && out.accent[3] < .05f, "steady foreground");
+    run(.01f, .5f, 16);
+    check(out.accent[7] > .7f && out.accent[3] < .05f, "quiet onset during a louder sound");
+    check(out.level[7] > .4f && out.level[7] < out.level[3], "shared reference");
+    run(.01f, .5f, 1000, 1);
+    check(out.level[3] < .15f, "quiet preset reduces sustained sounds");
+    run(1.f, 0, 16, 2);
+    check(!out.level[3] && !out.accent[7] && out.level[7] > .99f, "continuous and rapid reversal");
+    Cues betweenDraws;
+    betweenDraws.include(out);
+    run(0, 0, 32);
+    betweenDraws.include(out);
+    check(!out.level[7] && betweenDraws.level[7] > .99f, "short peak retention");
+}
+
+void routeCheck(unsigned rate, DWORD mask) {
+    using namespace channelCheck;
+    const unsigned channels = static_cast<unsigned>(std::popcount(mask));
+    const unsigned frames = rate / 5;
+    const unsigned steps = channels > 2 ? channels + 4 : channels;
+    std::vector<float> buffer(frames * channels);
+    for (unsigned step = 0; step < steps; ++step) {
+        const bool control = step >= channels;
+        const unsigned c = control ? step - channels : step;
+        const int input = control && c >= 2 ? 1 - static_cast<int>(c) : static_cast<int>(c);
+        const unsigned width = control ? 2 : channels;
+        makePulse(buffer.data(), rate, width, control ? 3 : mask, input);
+        Analyzer analyzer(rate, channels, mask);
+        Cues current, peaks;
+        for (unsigned f = 0; f < frames; ++f) {
+            float samples[8]{};
+            for (unsigned j = 0; j < width; ++j) {
+                const auto x = buffer[f * width + j];
+                check(std::abs(x) <= .0158f, "pulse amplitude");
+                if (f == 0 || f == frames - 1) check(x == 0.f, "pulse taper");
+                samples[j] = x; // Ideal stereo delivery occupies FL/FR on a surround route.
+            }
+            if (analyzer.push(samples, 2, current)) peaks.include(current);
+        }
+        const int expected = sector(channels, mask, c);
+        const bool both = control && c >= 2;
+        check(score(peaks.level, expected, control, both) == Verdict::Passed, "clean probe");
+        check(score({}, expected, control, both) == Verdict::Weak, "silent probe");
+        if (control) {
+            peaks.level[4] = .4f;
+            check(score(peaks.level, expected, true, both) == Verdict::SurroundFromStereo,
+                  "stereo upmix detected");
+        } else {
+            const int other = (expected + 1) % 9;
+            peaks.level[other] = peaks.level[expected];
+            check(score(peaks.level, expected, false, false) == Verdict::OtherChannels, "duplicate");
+            peaks.level[expected] = 0;
+            check(score(peaks.level, expected, false, false) == Verdict::Weak, "channel swap");
+        }
+    }
+}
+
+Frame waitForStart(Capture& capture) {
+    Frame result;
+    for (int i = 0; i < 350; ++i) {
+        result = capture.frame();
+        if (result.running || result.failed) break;
+        Sleep(20);
+    }
+    return result;
+}
+
+ULONGLONG created(HANDLE process) {
+    FILETIME start{}, end{}, kernel{}, user{};
+    check(GetProcessTimes(process, &start, &end, &kernel, &user) != FALSE, "process identity");
+    return (static_cast<ULONGLONG>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
+}
+
+void invalidSource() {
+    Capture capture;
+    capture.setMode(1);
+    const auto expected = created(GetCurrentProcess());
+    const auto reject = [&](DWORD pid, ULONGLONG stamp) {
+        capture.start({}, pid, stamp);
+        const Frame failed = waitForStart(capture);
+        check(failed.failed && !failed.running && !failed.channels && failed.level == Cues{}.level,
+              "invalid PID or stale app identity must not fall back to device capture");
+    };
+    reject(0xffffffffu, expected);
+    reject(GetCurrentProcessId(), expected + 1);
+    reject(GetCurrentProcessId(), 0);
+    reject(0, expected);
+    capture.stop();
+    check(capture.frame().status == L"Paused" && !capture.frame().failed, "pause clears failure");
+}
+
+void processExit() {
+    wchar_t path[32768]{};
+    const DWORD size = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    check(size && size < std::size(path), "test executable path");
+    auto command = L"\"" + std::wstring(path) + L"\" --silent-child";
+    STARTUPINFOW startup{sizeof startup};
+    PROCESS_INFORMATION child{};
+    check(CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                         nullptr, nullptr, &startup, &child) != FALSE, "silent test process");
+    CloseHandle(child.hThread);
+    Capture capture;
+    capture.start({}, child.dwProcessId, created(child.hProcess));
+    check(waitForStart(capture).running, "silent child activation");
+    check(WaitForSingleObject(child.hProcess, 4000) == WAIT_OBJECT_0, "silent child exit");
+    CloseHandle(child.hProcess);
+    Frame frame;
+    for (int i = 0; i < 100; ++i) {
+        frame = capture.frame();
+        if (frame.failed) break;
+        Sleep(10);
+    }
+    check(frame.failed && !frame.running && !frame.channels && frame.level == Cues{}.level,
+          "closed source must end capture");
+}
+
+// This optional smoke check briefly examines live audio on the default output.
+// It generates no playback and never stores audio or prints device/app names.
+void smoke() {
+    const auto endpoints = devices();
+    const auto choices = apps();
+    std::printf("Playback devices: %zu, app sessions: %zu\n", endpoints.size(), choices.size());
+    for (const auto& app : choices) check(app.pid && app.created, "picker identity");
+    Capture capture;
+    const auto expected = created(GetCurrentProcess());
+    capture.start({}, GetCurrentProcessId(), expected);
+    const Frame self = waitForStart(capture);
+    check(self.running && !self.failed && self.channels == 2, "process capture");
+    Sleep(250);
+    const Frame silent = capture.frame();
+    check(silent.running && silent.level == Cues{}.level, "process with no render stream");
+    capture.stop();
+    check(!capture.frame().running && !capture.frame().channels, "stop must clear format");
+    for (int i = 0; i < 3; ++i) {
+        capture.start({}, GetCurrentProcessId(), expected);
+        Sleep(1);
+        capture.stop();
+    }
+    processExit();
+    check(!endpoints.empty(), "active output needed for live test");
+    for (const auto& id : {std::wstring{}, endpoints.front().id}) {
+        capture.start(id, 0);
+        const Frame output = waitForStart(capture);
+        check(output.running && output.channels > 0, "endpoint capture");
+        Sleep(200);
+        check(capture.frame().running, "endpoint stability");
+        capture.stop();
+        check(!capture.frame().running && capture.frame().level == Cues{}.level, "clear on stop");
+    }
+    std::puts("App, default endpoint and pinned endpoint smoke passed.");
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring(argv[1]) == L"--silent-child") {
+        Sleep(1500);
+        return 0;
+    }
+    sampleFormats();
+    for (unsigned rate : {44100u, 48000u, 96000u}) {
+        layout(rate, 4, {8});
+        layout(rate, 3, {7, 3});
+        layout(rate, 0x30, {8, 8});
+        layout(rate, 0, {7, 3});
+        layout(rate, 0x3f, {0, 2, 1, 8, 6, 4});
+        layout(rate, 0x60f, {0, 2, 1, 8, 7, 3});
+        layout(rate, 0x63f, {0, 2, 1, 8, 6, 4, 7, 3});
+        layout(rate, 0x103, {0, 2, 5});
+        layout(rate, 0, {8, 8, 8, 8, 8, 8});
+        layout(rate, 3, {8, 8, 8, 8});
+        for (DWORD mask : {3u, 0x3fu, 0x60fu, 0x63fu}) routeCheck(rate, mask);
+    }
+    dynamics();
+    invalidSource();
+    std::puts("Audio format, direction, dynamics and capture scope checks passed.");
+    if (argc == 2 && std::wstring(argv[1]) == L"--live") smoke();
+    return 0;
+}

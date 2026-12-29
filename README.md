@@ -1,0 +1,94 @@
+<div align="center">
+
+<img src="assets/icon.png" width="80" alt="TruongRadar app icon">
+
+# TruongRadar
+
+See when game audio gets louder on your left or right.
+
+[![Download Windows installer](https://img.shields.io/badge/Windows_installer-0A84FF?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.1.0/TruongRadar-Windows-Setup.exe)
+[![Download Windows ZIP](https://img.shields.io/badge/Windows_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.1.0/TruongRadar-Windows-x64.zip)
+
+[![CI](https://github.com/iant4093/TruongRadar/actions/workflows/ci.yml/badge.svg)](https://github.com/iant4093/TruongRadar/actions/workflows/ci.yml)
+![Windows x64 preview](https://img.shields.io/badge/Windows_x64-v0.1.0_preview-555555)
+
+</div>
+
+TruongRadar is a free, open-source Windows app for Deaf and hard-of-hearing players. A steady engine on the right can stay visible while a new sound lights up the left. The radar leaves your playback settings alone.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/1-radar.webp" alt="Radar controls with a preview of curved sound cues"><p align="center"><sub><b>Center arcs</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/2-edges.webp" alt="Sound indicators along the edges of the preview"><p align="center"><sub><b>Screen edges</b></sub></p></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/3-mini.webp" alt="Compact circular radar preview"><p align="center"><sub><b>Mini radar</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/4-source.webp" alt="Audio source and direction controls"><p align="center"><sub><b>Audio source</b></sub></p></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/5-guide.webp" alt="Steps to check surround output and compare it with a familiar scene"><p align="center"><sub><b>Surround setup</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/6-settings.webp" alt="Settings for shortcuts, appearance and startup"><p align="center"><sub><b>Settings</b></sub></p></td>
+  </tr>
+</table>
+
+## Features
+
+- Show cues in a click-through overlay, a separate window or both.
+- Choose one app and its child processes, or all audio on a playback device.
+- Highlight new sounds, soften steady backgrounds or follow continuous levels.
+- Adjust cue size, color, outline and persistence. Give either side extra emphasis.
+- Save profiles for different games and pause from the system tray or a shortcut.
+
+## Install
+
+Use **Windows 11 x64** for per-app capture. On Windows 10 22H2 x64, choose an **All apps** output. [Microsoft’s per-app audio API](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) requires build 20348 or later.
+
+Run the installer for your Windows account, or extract the ZIP and open `TruongRadar.exe`. This preview has no Windows publisher signature. Compare your download with `SHA256SUMS` on the [release page](https://github.com/iant4093/TruongRadar/releases/tag/v0.1.0). Updates are manual.
+
+## Try it by sight
+
+1. On **Radar**, open **Mixed sounds** and select **Overlapping sounds**. The silent demo starts automatically. Watch for a brief left cue while the right stays lit.
+2. Start your game and let it play audio. Under **Listen to**, select the game. Choose **Show on** and a display.
+3. Select **Start radar** and switch back to the game. Press **Ctrl + Alt + R** to pause or resume. By default, closing the controls sends the app to the system tray.
+
+**Per-app capture is stereo.** A longer arc or bar means stronger audio on that side. Equal sides can mean centered speech or several sounds at once. The radar cannot identify footsteps, distance, elevation or player positions.
+
+**Optional surround check.** On **Audio source**, select an **All apps** output and **Check output channels**. Pause other audio and set a comfortable volume. Only **Play test sounds** starts the tones. Read the results on screen or stop at any time. A passing check describes the Windows output. The game must also send separate channels for **Speaker map** to show useful front and rear cues.
+
+## Troubleshooting
+
+| What you see | What to try |
+| --- | --- |
+| Game missing or no signal | Reopen the source list while the game plays audio. If needed, select its output. All apps on that device can trigger cues, including chat. |
+| Overlay missing | Focus the selected game. Try borderless or windowed mode, or choose **Separate window**. |
+| Misleading directions | If a mixer expands stereo to surround, use **Left and right**. For mono, use **Activity only**. |
+
+## Privacy and game rules
+
+Audio stays in memory. TruongRadar never accesses your microphone, saves audio or sends telemetry. Preferences and profiles live in `%LOCALAPPDATA%\TruongRadar`.
+
+TruongRadar uses Windows playback audio and desktop windows. It does not inject code into games or read game memory. **Check each publisher’s rules before playing.** Compatibility and permission vary, including when you use a second screen.
+
+## Tech
+
+| Area | Stack |
+| --- | --- |
+| App | C++20, Win32 and Direct2D |
+| Audio | Windows Audio Session API (WASAPI) loopback |
+| Delivery | GitHub Actions, Inno Setup and ZIP |
+
+## Build and test
+
+Install Visual Studio 2022 with **Desktop development with C++**, a recent Windows SDK and PowerShell 7.2 or later.
+
+```powershell
+pwsh -File ./build.ps1 -Test
+pwsh -File ./installer/package.ps1
+pwsh -File ./tests/install.ps1
+```
+
+Packaging verifies a pinned Inno Setup download and writes the installer, ZIP and checksums to `dist/`. The installer test uses an isolated folder to check startup, repair and removal.
+
+TruongRadar is licensed under the [MIT License](LICENSE).

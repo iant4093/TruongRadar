@@ -1,0 +1,50 @@
+name: Dependency audit
+
+on:
+  schedule:
+    - cron: "29 15 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Actions pins against upstream releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $lines = Select-String -Path '.github/workflows/*.y*ml' -Pattern '^\s*(?:-\s*)?uses:'
+          foreach ($line in ($lines.Line | Sort-Object -Unique)) {
+            if ($line -notmatch 'uses:\s+([\w.-]+/[\w.-]+)@([a-f0-9]{40})\s+#\s+(v\d+\.\d+\.\d+)\s*$') {
+              throw "Expected a full SHA and its release tag in $line"
+            }
+            $repo, $sha, $tag = $Matches[1], $Matches[2], $Matches[3]
+            $commit = Invoke-RestMethod "https://api.github.com/repos/$repo/commits/$tag" -Headers @{
+              Authorization = "Bearer $env:GH_TOKEN"
+            }
+            if ($commit.sha -ne $sha) { throw "$repo $tag does not match its pinned commit." }
+            Write-Host "Verified $repo $tag"
+          }
+      # The current native build uses the Windows SDK directly. Enable
+      # NuGet auditing automatically if a package manifest is introduced.
+      - name: Audit NuGet references when present
+        if: hashFiles('**/packages.config', '**/*.vcxproj', '**/*.csproj') != ''
+        env:
+          NuGetAudit: 'true'
+          NuGetAuditMode: all
+        run: |
+          $manifests = Get-ChildItem -File -Recurse -Include packages.config,*.vcxproj,*.csproj
+          foreach ($manifest in $manifests) {
+            $result = nuget restore $manifest.FullName -NonInteractive -PackagesDirectory "$env:RUNNER_TEMP/packages" 2>&1
+            $result | Write-Output
+            if ($LASTEXITCODE -ne 0 -or $result -match '\bNU190[0-5]\b') {
+              throw "NuGet audit requires review for $($manifest.Name)."
+            }
+          }

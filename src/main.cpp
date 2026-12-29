@@ -1,0 +1,826 @@
+#include "ui.h"
+#include "audio.h"
+#include "visual.h"
+#include "signal.h"
+#include "check.h"
+
+#include <roapi.h>
+#include <cwchar>
+#include <utility>
+#include <chrono>
+
+namespace radar {
+constexpr wchar_t WindowClass[] = L"TruongRadar.Main";
+constexpr UINT TrayMessage = WM_APP + 25;
+constexpr UINT ShowMain = WM_APP + 26;
+constexpr UINT Timer = 1;
+const vector<wstring> styles{L"Center arcs",L"Screen edges",L"Mini radar"};
+const vector<wstring> modes{L"Balanced",L"Quiet",L"Continuous"};
+const vector<wstring> destinations{L"Overlay",L"Separate window",L"Both"};
+const vector<wstring> coverages{L"Left and right",L"Speaker map",L"Activity only"};
+const vector<wstring> themes{L"Default",L"Graphite",L"Nord",L"Midnight",L"Ocean",L"Forest",L"Mocha",L"Plum",L"Rosé",L"Solar"};
+const vector<wstring> demos{L"Mixed sounds",L"Left and right",L"Surround sweep",L"Overlapping sounds"};
+const vector<wstring> shortcuts{L"Off",L"Ctrl + Alt + R",L"Ctrl + Shift + F9",L"Alt + Shift + R",L"Ctrl + Alt + F10"};
+const vector<wstring> sides{L"Equal",L"Stronger left",L"Stronger right"};
+const vector<wstring> swatchNames{L"Mint",L"Sky",L"Amber",L"Coral",L"Lilac",L"White",L"Lime",L"Pink"};
+constexpr COLORREF swatches[]{RGB(102,232,206),RGB(95,194,255),RGB(255,198,85),RGB(255,119,91),
+                              RGB(187,163,255),RGB(255,255,255),RGB(185,252,85),RGB(255,143,197)};
+
+static int colorIndex(COLORREF c) {
+    for (int i=0; i<int(std::size(swatches)); ++i) if (swatches[i]==c) return i;
+    return 0;
+}
+
+static void openUrl(HWND window,const wchar_t* url) {
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(window,L"open",url,nullptr,nullptr,SW_SHOWNORMAL)) <= 32)
+        MessageBoxW(window,url,L"Could not open this link",MB_OK|MB_ICONWARNING);
+}
+
+class Controller : public Surface {
+public:
+    Config config;
+    Capture capture;
+    Envelope envelope;
+    Visual overlay, companion;
+    Frame frame{};
+    vector<ScreenInfo> displays;
+    DWORD pid=0;
+    ULONGLONG selectedCreation=0;
+    int page=0, demo=0, editing=0;
+    bool live=false, playing=false, previewOut=false, suspended=false, overlayVisible=false;
+    bool smoke=false, registered=false, trayAdded=false, exiting=false, guide=false, reduced=false;
+    bool companionClosed=false;
+    uint64_t demoStart=0, demoPause=0;
+    HICON icon{};
+    RECT preview{};
+    HWND input{};
+    wstring note, lastStatus;
+    int left=224, content=780, mid=660, end=994, btm=622;
+    UINT trayRestart=RegisterWindowMessageW(L"TaskbarCreated");
+    Profile& p(){return config.profile();}
+    Options opts() {
+        Options o=p().view;
+        o.reduced |= reduced;
+        if (pal.high) {o.color=pal.ink; o.contrast=true;}
+        return o;
+    }
+    int indexOf(const wstring& id, bool second) {
+        for(int i=0;i<int(displays.size());++i) if(displays[i].id==id) return i;
+        return (second && displays.size()>1)?1:0;
+    }
+    wstring displayName(bool second) {
+        if (displays.empty()) return L"No display";
+        return displays[indexOf(second?p().companionMonitor:p().monitor,second)].title;
+    }
+    wstring source() {
+        if (p().application) return p().sourceName.empty()?L"Choose a game or app":p().sourceName;
+        return p().device.empty()?L"All audio · Default output":p().sourceName;
+    }
+    wstring status() {
+        if (previewOut) return L"Demo on display";
+        if (!live) return L"Paused";
+        if (suspended) return L"View hidden";
+        return frame.status.empty()?L"Connecting…":frame.status;
+    }
+    wstring coverage() {
+        if (!live) return L"Silent preview";
+        if (!frame.running) return L"No signal";
+        if (p().coverage==2 || !mappable(frame))
+            return L"Activity only";
+        if (frame.channels>2 && p().coverage==1) return to_wstring(frame.channels)+L" channels";
+        return L"Left and right";
+    }
+    void bind() {
+        if (registered) UnregisterHotKey(hwnd,1);
+        registered=false;
+        const int i=config.hotkey;
+        if (smoke || i==0) return;
+        const UINT modifiers[]{0,MOD_CONTROL|MOD_ALT,MOD_CONTROL|MOD_SHIFT,MOD_ALT|MOD_SHIFT,MOD_CONTROL|MOD_ALT};
+        const UINT keys[]{0,'R',VK_F9,'R',VK_F10};
+        registered=!!RegisterHotKey(hwnd,1,modifiers[i]|MOD_NOREPEAT,keys[i]);
+        if (!registered) note=L"Shortcut in use. Choose another in Settings.";
+    }
+    void tray(UINT op) {
+        if (smoke) return;
+        NOTIFYICONDATAW ni{sizeof(NOTIFYICONDATAW)};
+        ni.hWnd=hwnd; ni.uID=1;
+        ni.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
+        ni.uCallbackMessage=TrayMessage; ni.hIcon=icon;
+        const auto tip=L"TruongRadar · "+status()+L"\n"+source();
+        wcsncpy_s(ni.szTip,tip.c_str(),_TRUNCATE);
+        const bool ok=!!Shell_NotifyIconW(op,&ni);
+        if (op==NIM_ADD) trayAdded=ok;
+        if (op==NIM_DELETE) trayAdded=false;
+    }
+    void showMain() {
+        ShowWindow(hwnd,IsIconic(hwnd)?SW_RESTORE:SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+    void trayMenu() {
+        POINT point{}; GetCursorPos(&point);
+        SetForegroundWindow(hwnd);
+        int result=choose(hwnd,{point.x,point.y,point.x,point.y},
+            {L"Open TruongRadar",live?L"Pause radar":previewOut?L"Stop demo":L"Start radar",L"",L"Quit"});
+        PostMessageW(hwnd,WM_NULL,0,0);
+        if (result==0) showMain();
+        if (result==1) command(Action);
+        if (result==3) command(Exit);
+    }
+    void persist() {
+        if (smoke) return;
+        WINDOWPLACEMENT placement{sizeof placement};
+        if (GetWindowPlacement(hwnd,&placement)) {
+            config.left=placement.rcNormalPosition.left; config.top=placement.rcNormalPosition.top;
+        }
+        config.page=page==4?0:page;
+        if (!save(config)) note=L"Settings could not be saved.";
+    }
+    void timer() {
+        KillTimer(hwnd,Timer);
+        if (live || previewOut || (playing && page<2 && IsWindowVisible(hwnd) && !IsIconic(hwnd))) {
+            SetTimer(hwnd,Timer,suspended?180:live?std::max(8,1000/config.rate):33,nullptr);
+        }
+    }
+    void stop() {
+        live=playing=previewOut=suspended=overlayVisible=companionClosed=false;
+        KillTimer(hwnd,Timer);
+        overlay.hide(); companion.hide(); capture.stop(); envelope={}; frame={};
+        demoPause=0; lastStatus.clear();
+        tray(NIM_MODIFY);
+    }
+    bool gameFocused() const {
+        DWORD focus{};
+        GetWindowThreadProcessId(GetForegroundWindow(),&focus);
+        return pid && focus==pid;
+    }
+    void displaysForRun() {
+        if ((!live && !previewOut) || displays.empty()) return;
+        const bool overlayWanted=p().destination!=1 && (previewOut || !p().application || gameFocused());
+        if (overlayWanted) {
+            const auto r=displays[indexOf(p().monitor,false)].rect;
+            overlay.show(hwnd,r,false,opts());
+            overlayVisible=overlay.handle()!=nullptr;
+        } else {overlay.hide(); overlayVisible=false;}
+        if (p().destination!=0 && !companionClosed) {
+            const auto r=displays[indexOf(p().companionMonitor,true)].rect;
+            companion.show(hwnd,r,true,opts());
+        } else companion.hide();
+        if ((overlayWanted&&!overlayVisible)||(p().destination!=0&&!companionClosed&&!companion.handle())) {
+            stop(); note=L"Could not create the selected display.";
+        }
+    }
+    void screenChange() {
+        displays=monitors();
+        if (live||previewOut) {
+            stop(); note=L"Displays changed. Check placement before restarting.";
+        }
+        layout();
+    }
+    bool selectSource();
+    void start(bool demoOnly) {
+        if (live||previewOut) { stop(); return; }
+        if (displays.empty()) {note=L"No display available."; return;}
+        if (!demoOnly && p().application && !pid) {
+            showMain();
+            if (!selectSource()) return;
+        }
+        note.clear(); envelope={}; frame={};
+        if (demoOnly) {
+            demoStart=GetTickCount64(); demoPause=0; playing=previewOut=true;
+        } else {
+            playing=false; live=true; suspended=true;
+            capture.setMode(p().mode);
+        }
+        displaysForRun(); timer(); tick(); tray(NIM_MODIFY);
+    }
+    Frame sample() {
+        if (live) return frame;
+        const uint64_t ms=playing?GetTickCount64()-demoStart:demoPause;
+        auto f=example(ms,demo);
+        for (auto& v : f.level) v=std::min(1.f,v*p().gain/100.f);
+        return f;
+    }
+    void tick() {
+        const bool visible=IsWindowVisible(hwnd) && !IsIconic(hwnd);
+        const auto old=frame;
+        if (live) {
+            if (p().application && p().destination!=1 && gameFocused()!=overlayVisible) displaysForRun();
+            if (!live) { layout(); return; }
+            const bool anyView=overlayVisible || (visible && page<2)
+                || (companion.visible() && !IsIconic(companion.handle()));
+            if (suspended==anyView) {
+                suspended=!anyView;
+                if (suspended) {capture.stop(); frame={}; envelope={};}
+                else if (p().application && (!pid || !selectedCreation)) {
+                    stop(); note=L"Choose the running app again."; layout(); return;
+                } else capture.start(p().device,p().application?pid:0,p().application?selectedCreation:0);
+                timer();
+            }
+            if (!suspended) {
+                frame=envelope.update(capture.frame(),p(),GetTickCount64());
+                if (frame.failed) {
+                    auto reason=frame.status; stop(); pid=0; note=reason; layout(); return;
+                }
+            }
+        }
+        if (live||previewOut) {
+            auto f=sample();
+            if (previewOut) f.status=L"Visual demo";
+            const auto v=opts();
+            overlay.update(f,v); companion.update(f,v);
+        }
+        if (lastStatus!=status() || old.channels!=frame.channels || old.mask!=frame.mask) {
+            lastStatus=status();
+            tray(NIM_MODIFY);
+            if (live && page<2 && elements.contains(Demo)) {
+                auto& item=elements.at(Demo);
+                item.value=coverage();
+                SetWindowTextW(GetDlgItem(hwnd,Demo),item.value.c_str());
+                InvalidateRect(GetDlgItem(hwnd,Demo),nullptr,FALSE);
+            }
+            if (visible) {
+                SetWindowTextW(hwnd,(L"TruongRadar  ·  "+lastStatus).c_str());
+                InvalidateRect(hwnd,nullptr,FALSE);
+            }
+        } else if (visible && page<2 && (!live || old.level!=frame.level || old.accent!=frame.accent)) {
+            InvalidateRect(hwnd,&preview,FALSE);
+        }
+    }
+    void layout();
+    void paint(HDC dc);
+    void command(int id);
+    LRESULT handle(UINT msg, WPARAM w, LPARAM l);
+    int menu(int id, const vector<wstring>& names, int selected=-1) {
+        RECT r{};
+        if (!GetWindowRect(GetDlgItem(hwnd,id),&r)) {
+            GetWindowRect(hwnd,&r);
+            r.left+=px(220); r.top+=px(100); r.bottom=r.top;
+        }
+        return choose(hwnd,r,names,selected);
+    }
+    void label(int id,int y,wstring title,wstring value) {
+        button(id,box(mid,y,end-mid,42),title,Role::Value,value);
+    }
+    void editProfile(int kind);
+    void saveProfile();
+    void cancelEdit() {
+        editing=0;
+        if (input) DestroyWindow(input);
+        input=nullptr;
+    }
+};
+
+static const wchar_t* titles[]{L"Radar",L"Appearance",L"Audio source",L"Profiles",L"Settings"};
+static const wchar_t* desc[]{
+    L"See where sound is strongest in your mix.",
+    L"Adjust how cues look without changing your audio.",
+    L"Choose what the radar listens to and how to read it.",
+    L"Keep different setups for different games.",
+    L"Personalize the control window and startup behavior."};
+
+void Controller::layout() {
+    if (!hwnd) return;
+    RECT rc{}; GetClientRect(hwnd,&rc);
+    if (IsIconic(hwnd) || rc.right<50 || rc.bottom<50) return;
+    screenW=MulDiv(rc.right,96,dpi); screenH=MulDiv(rc.bottom,96,dpi);
+    const int rail=190;
+    left=rail+30; end=screenW-30; btm=screenH-26;
+    content=end-left;
+    mid=end-std::clamp(content*43/100,325,440);
+    preview=box(left+1,147,mid-left-24,btm-147-110);
+    auto previous=std::move(elements);
+    elements.clear();
+    const int focus=GetDlgCtrlID(GetFocus());
+    auto& pr=p(); const auto& v=pr.view;
+    const wchar_t* glyphs[]{L"\xE9D9",L"\xE790",L"\xE767",L"\xE8B7",L"\xE713"};
+    for (int i=0;i<5;++i) button(Radar+i,box(12,i<4?93+i*48:btm-30,rail-24,41),titles[i],
+        page==i?Role::Selected:Role::Nav,L"",glyphs[i]);
+    if (page!=3) button(ProfilePick,box(end-196,30,196,38),L"",Role::Value,pr.name);
+    if (page<2) {
+        const int w=mid-left-22;
+        button(Demo,box(left,btm-91,w-113,39),L"",Role::Value,live?coverage():demos[demo]);
+        button(DemoPlay,box(mid-126,btm-91,104,39),
+               live?L"Pause":playing?L"Freeze":L"Play demo",Role::Button);
+        button(DemoOut,box(left,btm-42,w,42),live?L"Audio source and coverage":previewOut?L"Stop display demo":L"Try on display",Role::Button);
+    }
+    if (page==0) {
+        label(SourcePick,103,L"Listen to",source());
+        label(Destination,155,L"Show on",destinations[pr.destination]);
+        if (pr.destination!=1) label(Screen,207,L"Overlay",displayName(false));
+        if (pr.destination!=0) label(Screen2,pr.destination==2?259:207,L"Window",displayName(true));
+        const int y=pr.destination==2?320:268;
+        label(Style,y,L"Style",styles[v.style]);
+        label(Mode,y+52,L"Response",modes[pr.mode]);
+        label(Gain,y+104,L"Sensitivity",to_wstring(pr.gain)+L"%");
+        button(Action,box(mid,btm-48,end-mid,48),live?L"Pause radar":previewOut?L"Stop demo":L"Start radar",
+               Role::Primary,L"",live||previewOut?L"\xE769":L"\xE768");
+    } else if (page==1) {
+        label(Style,103,L"Style",styles[v.style]);
+        label(Color,151,L"Cue color",swatchNames[colorIndex(v.color)]);
+        label(Radius,199,L"Radius",to_wstring(v.radius)+L" px");
+        label(Width,247,L"Thickness",to_wstring(v.thickness)+L" px");
+        label(Opacity,295,L"Opacity",to_wstring(v.opacity)+L"%");
+        label(Trail,343,L"Persistence",to_wstring(pr.trail)+L" ms");
+        label(Emphasis,391,L"Emphasis",sides[v.emphasis]);
+        label(Placement,439,L"Position",to_wstring(v.x)+L", "+to_wstring(v.y));
+        label(Contrast,487,L"Outline",v.contrast?L"On":L"Off");
+        const int half=(end-mid-10)/2;
+        button(ResetStyle,box(mid,btm-42,half,42),L"Reset style");
+        button(BackToRadar,box(mid+half+10,btm-42,half,42),L"Done",Role::Primary);
+    } else if (page==2) {
+        if (guide) {
+            button(GuideBack,box(left,btm-44,145,44),L"Back");
+            button(SoundPanel,box(left+155,btm-44,195,44),L"Windows sound");
+            button(Check,box(mid,btm-44,end-mid,44),L"Check output channels",Role::Primary);
+        } else {
+            button(SourcePick,box(left,138,content,48),L"Source",Role::Value,source());
+            button(Coverage,box(left,243,content,48),L"Direction",Role::Value,coverages[pr.coverage]);
+            button(Guide,box(left,btm-107,(content-12)/2,44),L"Get more directions");
+            button(Check,box(left+(content+12)/2,btm-107,(content-12)/2,44),L"Check output channels");
+            button(BackToRadar,box(left,btm-46,content,46),L"Back to radar",Role::Primary);
+        }
+    } else if (page==3) {
+        if (editing) {
+            if (!input) {
+                input=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
+                    0,0,0,0,hwnd,reinterpret_cast<HMENU>(INT_PTR(ProfileName)),nullptr,nullptr);
+                SendMessageW(input,EM_SETLIMITTEXT,40,0);
+                SetWindowTextW(input,editing==RenameProfile?pr.name.c_str():L"");
+                SendMessageW(input,EM_SETSEL,0,-1);
+            }
+            RECT r=box(left,149,content,36);
+            SetWindowPos(input,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER);
+            SendMessageW(input,WM_SETFONT,reinterpret_cast<WPARAM>(font(18)),TRUE);
+            button(CancelEdit,box(left,209,130,42),L"Cancel");
+            button(ProfileSave,box(left+142,209,160,42),L"Save profile",Role::Primary);
+        } else {
+            button(ProfilePick,box(left,137,content,48),L"Profile",Role::Value,pr.name);
+            const int w=(content-30)/4;
+            button(NewProfile,box(left,207,w,41),L"New",Role::Primary);
+            button(DuplicateProfile,box(left+w+10,207,w,41),L"Duplicate");
+            button(RenameProfile,box(left+2*w+20,207,w,41),L"Rename");
+            button(RemoveProfile,box(left+3*w+30,207,w,41),L"Delete",Role::Danger);
+            button(Reset,box(left,btm-43,180,43),L"Reset this profile",Role::Subtle);
+            button(BackToRadar,box(end-180,btm-43,180,43),L"Use profile",Role::Primary);
+        }
+    } else {
+        auto pref=[&](int id,int y,wstring key,wstring val){button(id,box(left,y,content,44),key,Role::Value,val);};
+        pref(Theme,108,L"Theme",themes[config.theme]);
+        pref(Shortcut,161,L"Pause key",shortcuts[config.hotkey]);
+        pref(Speed,214,L"Refresh rate",to_wstring(config.rate)+L" Hz");
+        pref(Reduced,267,L"Motion",v.reduced?L"Reduced":L"Follow Windows");
+        pref(Tray,320,L"On close",config.tray?L"Keep in tray":L"Quit");
+        pref(Login,373,L"On login",startupEnabled()?L"Start paused in tray":L"Off");
+        const int w=(content-20)/3;
+        button(Repo,box(left,btm-44,w,44),L"Project on GitHub");
+        button(Releases,box(left+w+10,btm-44,w,44),L"View releases");
+        button(Exit,box(left+2*w+20,btm-44,w,44),L"Quit TruongRadar",Role::Danger);
+    }
+    for (const auto& [id,e] : previous) if (!elements.contains(id)) DestroyWindow(GetDlgItem(hwnd,id));
+    if (focus>0 && !elements.contains(focus) && !editing && GetForegroundWindow()==hwnd)
+        SetFocus(GetDlgItem(hwnd,Radar+page));
+    SetWindowTextW(hwnd,(L"TruongRadar  ·  "+status()).c_str());
+    InvalidateRect(hwnd,nullptr,FALSE);
+}
+
+void Controller::paint(HDC dc) {
+    RECT client{}; GetClientRect(hwnd,&client);
+    fill(dc,client,pal.bg);
+    fill(dc,box(0,0,190,screenH),pal.rail);
+    fill(dc,box(189,0,1,screenH),pal.stroke);
+    DrawIconEx(dc,px(21),px(32),icon,px(31),px(31),0,nullptr,DI_NORMAL);
+    text(dc,L"TruongRadar",box(60,28,126,38),pal.ink,17,600);
+    text(dc,titles[page],box(left,21,content-200,39),pal.ink,27,600);
+    text(dc,desc[page],box(left,61,content,26),pal.dim,14);
+    panel(dc,box(14,btm-144,161,92),pal.panel,pal.stroke);
+    const bool active=live&&frame.running&&!suspended;
+    panel(dc,box(28,btm-125,9,9),active?pal.accent:pal.dim,pal.rail,5);
+    text(dc,previewOut?L"Demo":active?L"Listening":live?L"Waiting":L"Paused",box(46,btm-134,116,26),pal.ink,14,600);
+    text(dc,live?coverage():L"No capture",box(28,btm-108,132,20),pal.dim,13);
+    text(dc,registered?shortcuts[config.hotkey]:L"Shortcut off",box(28,btm-86,132,20),pal.dim,12);
+    if (page<2) {
+        panel(dc,box(left,103,mid-left-22,btm-103-109),pal.panel,pal.stroke);
+        const int width=mid-left-50;
+        text(dc,live?L"Live preview":L"Silent preview",box(left+15,109,width/2,30),pal.ink,14,600);
+        text(dc,live?coverage():L"Demo only",box(left+width/2+12,109,width/2,30),pal.accent,13,600,DT_RIGHT);
+        drawPreview(dc,preview,sample(),opts());
+        if (page==0) {
+            wstring hint=live?status():previewOut?L"Visual demo only. No audio capture.":
+                p().application?L"App capture includes child processes.":L"Includes every app on this output.";
+            if (live && !suspended && p().application && !gameFocused() && p().destination==0 && frame.running)
+                hint=L"Switch to the selected game to see cues.";
+            if (!note.empty()) hint=note;
+            text(dc,hint,box(mid,btm-97,end-mid,45),pal.dim,13,400,DT_LEFT,true);
+        }
+    } else if (page==2) {
+        if (guide) {
+            auto section=[&](int i,const wchar_t* title,const wchar_t* body) {
+                const int y=110+101*i;
+                text(dc,title,box(left,y,content,27),pal.ink,17,600);
+                text(dc,body,box(left,y+34,content,65),pal.dim,14,400,DT_LEFT,true);
+            };
+            section(0,L"1    Find a surround output",L"To show front and rear cues, the game must send separate speaker channels. Open Windows sound settings to see your devices. A two-channel headset on its own gives left and right.");
+            section(1,L"2    Keep your listening preferences",L"An existing mixer can send surround to a stereo headset. Note your original game output first. Choose a discrete speaker layout if the game offers one. Turn off simulated expansion for the test.");
+            section(2,L"3    Check the route",L"Choose that output as your source. Run the channel check only when ready to play test sounds. Check that a stereo test stays left and right. This checks the route, not the game's mix.");
+            section(3,L"4    Compare in a known scene",L"Use Speaker map only for independent channels. If rear cues appear during stereo playback, switch back to Left and right. Restore the original game output at any time.");
+        } else {
+            text(dc,L"Playback source",box(left,100,content,28),pal.ink,16,600);
+            text(dc,p().application?L"Only the selected app and its child processes. Open a game and play audio to make it appear.":
+                 L"All audio on this output can trigger cues, including voice chat and notifications.",
+                 box(left,194,content,43),pal.dim,14,400,DT_LEFT,true);
+            text(dc,L"Left and right is the default. Speaker map uses separate channels when present. Activity only hides direction.",
+                 box(left,302,content,55),pal.dim,14,400,DT_LEFT,true);
+            panel(dc,box(left,361,content,113),pal.panel,pal.stroke);
+            text(dc,live?status():L"Ready when you are",box(left+18,371,content-36,28),pal.ink,16,600);
+            const wstring signal=live?coverage()+L"  ·  "+to_wstring(frame.channels)+L" input channels":
+                L"Start from Radar to check your live signal. The visual preview uses no audio.";
+            text(dc,signal,box(left+18,403,content-36,23),pal.dim);
+            text(dc,L"Changing sources pauses capture. Playback and volume stay unchanged.",box(left+18,432,content-36,30),pal.dim,13);
+        }
+    } else if (page==3) {
+        text(dc,editing?L"Profile name":L"Current profile",box(left,101,content,28),pal.ink,16,600);
+        if (!editing) {
+            panel(dc,box(left,282,content,209),pal.panel,pal.stroke);
+            auto row=[&](int line,const wchar_t* title,const wstring& value) {
+                const int y=297+36*line;
+                text(dc,title,box(left+20,y,160,30),pal.dim);
+                text(dc,value,box(left+195,y,content-219,30),pal.ink,15,600,DT_RIGHT);
+            };
+            row(0,L"Source",source());
+            row(1,L"Display",destinations[p().destination]); row(2,L"Appearance",styles[p().view.style]);
+            row(3,L"Response",modes[p().mode]); row(4,L"Direction",coverages[p().coverage]);
+            text(dc,L"Changes save locally. Confirm the app again after switching profiles or restarting.",box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
+        } else text(dc,L"Use a unique name up to 40 characters long.",box(left,272,content,34),pal.dim);
+    } else {
+        text(dc,L"TruongRadar  ·  0.1.0",box(left,445,content,34),pal.ink,18,600);
+        text(dc,L"Audio stays in memory. No recordings or telemetry. Closing to the tray keeps an active radar running. Check each game's rules before use. Updates are manual through GitHub Releases.",
+             box(left,486,content,85),pal.dim,14,400,DT_LEFT,true);
+    }
+    if (!note.empty() && page!=0)
+        text(dc,note,box(left,btm+2,content,23),pal.accent,13,600);
+}
+
+bool Controller::selectSource() {
+    auto choices=apps();
+    auto outputs=devices();
+    vector<wstring> names;
+    for (auto& a:choices) names.push_back(L"App   ·   "+a.name+L"   ("+to_wstring(a.pid)+L")");
+    if (!choices.empty()) names.emplace_back();
+    const int firstOutput=int(names.size());
+    names.push_back(L"All apps   ·   Follow default output");
+    for (auto& d:outputs) names.push_back(L"All apps   ·   "+d.name);
+    int i=menu(SourcePick,names);
+    if (i<0) return false;
+    stop();
+    if (i<firstOutput) {
+        if (i>=int(choices.size())) return false;
+        pid=choices[i].pid; selectedCreation=choices[i].created;
+        p().application=true; p().device.clear(); p().sourceName=choices[i].name;
+    } else {
+        pid=0; p().application=false;
+        p().device=i==firstOutput?L"":outputs[i-firstOutput-1].id;
+        p().sourceName=i==firstOutput?L"":outputs[i-firstOutput-1].name;
+    }
+    p().coverage=0;
+    return true;
+}
+
+void Controller::editProfile(int kind) {
+    if (kind!=RenameProfile && config.profiles.size()>=32) {note=L"Up to 32 profiles can be saved.";return;}
+    editing=kind;
+}
+
+void Controller::saveProfile() {
+    wchar_t buf[42]{}; GetWindowTextW(input,buf,42);
+    wstring name=buf;
+    name.erase(0,name.find_first_not_of(L" \t\r\n"));
+    if (!name.empty()) name.erase(name.find_last_not_of(L" \t\r\n")+1);
+    if (name.empty()) { note=L"Enter a name."; return; }
+    for(int i=0;i<int(config.profiles.size());++i) {
+        if (editing==RenameProfile&&i==config.active) continue;
+        if (_wcsicmp(name.c_str(),config.profiles[i].name.c_str())==0) {
+            note=L"That name is already in use."; return;
+        }
+    }
+    if(editing!=RenameProfile) {
+        auto next=editing==DuplicateProfile?p():Profile{};
+        stop(); pid=0; config.profiles.push_back(next); config.active=int(config.profiles.size())-1;
+    }
+    p().name=name;
+    cancelEdit();
+}
+
+void Controller::command(int id) {
+    note.clear();
+    if (id>=Radar && id<=Settings) {
+        page=id-Radar; guide=false; cancelEdit();
+    }
+    auto choice=[&](int& field,const vector<wstring>& list) {
+        int idx=menu(id,list,field); if(idx>=0) field=idx;
+    };
+    auto numeric=[&](int& field,const vector<int>& values,const wchar_t* suffix) {
+        vector<wstring> list; int sel=-1;
+        for (int v:values) {
+            if (v==field) sel=int(list.size());
+            list.push_back(to_wstring(v)+suffix);
+        }
+        int idx=menu(id,list,sel); if (idx>=0) field=values[idx];
+    };
+    auto& v=p().view;
+    switch(id) {
+    case SourcePick: selectSource(); break;
+    case ProfilePick: {
+        vector<wstring> list;
+        for (auto& item:config.profiles) list.push_back(item.name);
+        int i=menu(id,list,config.active);
+        if (i>=0 && i!=config.active) {stop(); pid=0; config.active=i;}
+        break;
+    }
+    case Action: start(false); break;
+    case BackToRadar: page=0; guide=false; break;
+    case DemoOut: if (live) page=2; else start(true); break;
+    case Demo:
+        if (live) {page=2; break;}
+        choice(demo,demos); demoPause=0; demoStart=GetTickCount64(); playing=true;
+        break;
+    case DemoPlay:
+        if (live) stop();
+        else {
+            if (playing) demoPause=GetTickCount64()-demoStart;
+            else demoStart=GetTickCount64()-demoPause;
+            playing=!playing;
+        }
+        break;
+    case Destination: choice(p().destination,destinations); companionClosed=false; displaysForRun(); break;
+    case Screen:
+    case Screen2: {
+        vector<wstring> names;
+        for (const auto& d:displays) names.push_back(d.id+L"   "+d.title);
+        auto& key=id==Screen?p().monitor:p().companionMonitor;
+        int sel=menu(id,names,indexOf(key,id==Screen2));
+        if (sel>=0 && sel<int(displays.size())) key=displays[sel].id;
+        displaysForRun();
+        break;
+    }
+    case Mode: choice(p().mode,modes); capture.setMode(p().mode); break;
+    case Style: choice(v.style,styles); break;
+    case Radius: numeric(v.radius,{48,64,80,100,120,150,180,220,260,300},L" px"); break;
+    case Width: numeric(v.thickness,{2,3,4,5,6,7,8,10,12,16,20,24,30},L" px"); break;
+    case Opacity: numeric(v.opacity,{15,25,35,50,60,70,80,90,100},L"%"); break;
+    case Trail: numeric(p().trail,{0,60,100,140,180,240,320,500,700},L" ms"); break;
+    case Gain: numeric(p().gain,{25,50,65,80,90,100,110,125,150,175,200,250},L"%"); break;
+    case Placement: {
+        const int sel=menu(id,{L"Horizontal offset",L"Vertical offset",L"Reset position"});
+        if(sel==2) {v.x=0; v.y=0;}
+        if(sel==0||sel==1) numeric(sel==0?v.x:v.y,{-800,-500,-320,-180,-100,-60,-30,-15,-5,0,5,15,30,60,100,180,320,500,800},L" px");
+        break;
+    }
+    case Color: {
+        int next=menu(id,swatchNames,colorIndex(v.color)); if(next>=0) v.color=swatches[next]; break;
+    }
+    case Contrast: v.contrast=!v.contrast; break;
+    case Reduced: v.reduced=!v.reduced; break;
+    case ResetStyle: v={}; p().trail=180; break;
+    case Emphasis: choice(v.emphasis,sides); break;
+    case Coverage: {
+        const auto sel=menu(id,coverages,p().coverage);
+        if (sel>=0) {
+            if (sel==1 && MessageBoxW(hwnd,
+                L"Speaker map shows the channels Windows provides. Some mixers create surround from stereo. Use the channel check and a known game scene before relying on rear cues.\n\nUse speaker map when channels are available?",
+                L"Speaker map",MB_OKCANCEL|MB_DEFBUTTON2)!=IDOK) break;
+            p().coverage=sel; envelope={};
+        }
+        break;
+    }
+    case Guide: guide=true; break;
+    case GuideBack: guide=false; break;
+    case SoundPanel: openUrl(hwnd,L"ms-settings:sound"); break;
+    case Check:
+        if (p().application) {
+            MessageBoxW(hwnd,L"Choose an All apps output under Source first. The channel check can test a playback device, not another app's private mix.",
+                L"Select an output",MB_OK);
+            guide=false;
+        } else {
+            stop();
+            checkDirections(hwnd,p().device);
+        }
+        break;
+    case Theme: choice(config.theme,themes); colors(config.theme); break;
+    case Shortcut: choice(config.hotkey,shortcuts); bind(); break;
+    case Speed: numeric(config.rate,{30,60},L" Hz"); break;
+    case Tray: config.tray=!config.tray; break;
+    case Login: if (!smoke&&!setStartup(!startupEnabled())) note=L"Windows could not change startup."; break;
+    case NewProfile: case DuplicateProfile: case RenameProfile: editProfile(id); break;
+    case CancelEdit: cancelEdit(); break;
+    case ProfileSave: saveProfile(); break;
+    case Reset: case RemoveProfile:
+        if (id==RemoveProfile && config.profiles.size()==1) {note=L"Keep at least one profile."; break;}
+        if (MessageBoxW(hwnd,id==Reset?L"Restore the current profile's default settings?":L"Delete this profile?",
+                        L"TruongRadar",MB_OKCANCEL|MB_DEFBUTTON2)==IDOK) {
+            stop(); pid=0;
+            if(id==Reset) {auto name=p().name; p()=Profile{}; p().name=name;}
+            else {config.profiles.erase(config.profiles.begin()+config.active);config.active=0;}
+        }
+        break;
+    case Releases: openUrl(hwnd,L"https://github.com/iant4093/TruongRadar/releases"); break;
+    case Repo: openUrl(hwnd,L"https://github.com/iant4093/TruongRadar"); break;
+    case Exit: DestroyWindow(hwnd); return;
+    }
+    timer(); layout(); persist();
+    if (editing && input) SetFocus(input);
+}
+
+LRESULT Controller::handle(UINT msg,WPARAM w,LPARAM l) {
+    if (msg==trayRestart && trayRestart!=0) {
+        tray(NIM_ADD); if (!trayAdded) showMain(); return 0;
+    }
+    switch (msg) {
+    case WM_CREATE: {
+        dpi=GetDpiForWindow(hwnd);
+        colors(config.theme);
+        BOOL dark=TRUE;
+        DwmSetWindowAttribute(hwnd,DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof dark);
+        SendMessageW(hwnd,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(icon));
+        BOOL animations=TRUE;
+        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animations,0)) reduced=!animations;
+        displays=monitors();
+        bind(); tray(NIM_ADD); layout();
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        auto info=reinterpret_cast<MINMAXINFO*>(l);
+        const UINT actual=GetDpiForWindow(hwnd);
+        RECT min{0,0,MulDiv(931,actual,96),MulDiv(624,actual,96)};
+        AdjustWindowRectExForDpi(&min,WS_OVERLAPPEDWINDOW,FALSE,0,actual);
+        MONITORINFO mi{sizeof mi};
+        GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mi);
+        info->ptMinTrackSize={std::min(min.right-min.left,mi.rcWork.right-mi.rcWork.left),
+                              std::min(min.bottom-min.top,mi.rcWork.bottom-mi.rcWork.top)};
+        return 0;
+    }
+    case WM_SETTINGCHANGE: {
+        BOOL animations=TRUE;
+        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animations,0)) reduced=!animations;
+        colors(config.theme); layout(); return 0;
+    }
+    case WM_DISPLAYCHANGE: screenChange(); return 0;
+    case WM_DPICHANGED: {
+        dpi=HIWORD(w); clearFonts();
+        auto r=reinterpret_cast<RECT*>(l);
+        SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
+        layout(); return 0;
+    }
+    case WM_SHOWWINDOW: case WM_SIZE:
+        if (msg==WM_SIZE && w!=SIZE_MINIMIZED) {
+            const int fit=std::max(24,std::min({int(GetDpiForWindow(hwnd)),LOWORD(l)*96/931,HIWORD(l)*96/624}));
+            if (dpi!=fit) {dpi=fit;clearFonts();}
+            layout();
+        }
+        timer(); break;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC out=BeginPaint(hwnd,&ps);
+        if (ps.rcPaint.right>ps.rcPaint.left && ps.rcPaint.bottom>ps.rcPaint.top) {
+            if (page<2 && EqualRect(&ps.rcPaint,&preview)) drawPreview(out,preview,sample(),opts());
+            else {
+                RECT rc{}; GetClientRect(hwnd,&rc);
+                auto dc=CreateCompatibleDC(out);
+                auto bitmap=CreateCompatibleBitmap(out,rc.right,rc.bottom);
+                if (bitmap && dc) {
+                    auto previous=SelectObject(dc,bitmap);
+                    paint(dc);
+                    BitBlt(out,0,0,rc.right,rc.bottom,dc,0,0,SRCCOPY);
+                    SelectObject(dc,previous);
+                } else paint(out);
+                if (bitmap) DeleteObject(bitmap);
+                if (dc) DeleteDC(dc);
+            }
+        }
+        EndPaint(hwnd,&ps); return 0;
+    }
+    case WM_CTLCOLOREDIT: {
+        auto dc=reinterpret_cast<HDC>(w); SetTextColor(dc,pal.ink);SetBkColor(dc,pal.btn);
+        return reinterpret_cast<LRESULT>(editBrush);
+    }
+    case WM_DRAWITEM: drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(l)); return TRUE;
+    case WM_COMMAND:
+        if (HIWORD(w)==BN_CLICKED && elements.contains(LOWORD(w))) command(LOWORD(w));
+        return 0;
+    case WM_TIMER: if (w==Timer) tick(); return 0;
+    case WM_HOTKEY: if (w==1 && IsWindowEnabled(hwnd)) command(Action); return 0;
+    case WM_APP+7:
+        if (p().destination==2) {companionClosed=true; companion.hide();}
+        else stop();
+        layout(); return 0;
+    case ShowMain: showMain(); return 0;
+    case TrayMessage:
+        if ((l==WM_LBUTTONUP || l==WM_RBUTTONUP) && IsWindowEnabled(hwnd)) trayMenu();
+        return 0;
+    case WM_POWERBROADCAST:
+        if (w==PBT_APMSUSPEND) {stop(); layout();}
+        return TRUE;
+    case WM_CLOSE:
+        if (config.tray && trayAdded) {ShowWindow(hwnd,SW_HIDE); timer(); persist();}
+        else DestroyWindow(hwnd);
+        return 0;
+    case WM_ENDSESSION: if (w) DestroyWindow(hwnd); return 0;
+    case WM_DESTROY:
+        exiting=true;
+        persist(); stop();
+        if (registered) UnregisterHotKey(hwnd,1);
+        tray(NIM_DELETE);
+        PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd,msg,w,l);
+}
+
+LRESULT CALLBACK mainProc(HWND window,UINT msg,WPARAM w,LPARAM l) {
+    auto c=reinterpret_cast<Controller*>(GetWindowLongPtrW(window,GWLP_USERDATA));
+    if (msg==WM_NCCREATE) {
+        c=static_cast<Controller*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
+        c->hwnd=window; SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(c));
+    }
+    if (c) return c->handle(msg,w,l);
+    return DefWindowProcW(window,msg,w,l);
+}
+
+int run(HINSTANCE instance,const wstring& args) {
+    Controller c;
+    c.smoke=args==L"--smoke-test";
+    const bool test=GetEnvironmentVariableW(L"TRUONGRADAR_TEST_DIR",nullptr,0)>0;
+    if (!c.smoke) {
+        HANDLE mutex=CreateMutexW(nullptr,FALSE,test?L"Local\\TruongRadar.Test":L"Local\\TruongRadar.App");
+        if (mutex && GetLastError()==ERROR_ALREADY_EXISTS) {
+            HWND open=FindWindowW(WindowClass,nullptr);
+            if (open) PostMessageW(open,ShowMain,0,0);
+            CloseHandle(mutex);
+            return 0;
+        }
+        c.config=load();
+        c.page=c.config.page;
+    }
+    INITCOMMONCONTROLSEX ic{sizeof(ic),ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&ic);
+    c.icon=LoadIconW(instance,MAKEINTRESOURCEW(101));
+    WNDCLASSEXW wc{sizeof wc};
+    wc.lpfnWndProc=mainProc; wc.hInstance=instance; wc.hIcon=c.icon; wc.hIconSm=c.icon;
+    wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.lpszClassName=WindowClass;
+    if (!RegisterClassExW(&wc)) return 3;
+    c.dpi=GetDpiForSystem();
+    constexpr DWORD style=WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN;
+    RECT work{}; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    RECT r=c.box(0,0,1024,675);
+    AdjustWindowRectExForDpi(&r,style,FALSE,0,c.dpi);
+    int width=std::min(r.right-r.left,work.right-work.left);
+    int height=std::min(r.bottom-r.top,work.bottom-work.top);
+    int x=c.config.left,y=c.config.top;
+    RECT title{x,y,x==CW_USEDEFAULT?0:x+160,y==CW_USEDEFAULT?0:y+30};
+    if(x==CW_USEDEFAULT || y==CW_USEDEFAULT || !MonitorFromRect(&title,MONITOR_DEFAULTTONULL)) {
+        x=work.left+std::max(0L,(work.right-work.left-width)/2);
+        y=work.top+std::max(0L,(work.bottom-work.top-height)/2);
+    }
+    HWND h=CreateWindowExW(0,WindowClass,L"TruongRadar",style,x,y,width,height,nullptr,nullptr,instance,&c);
+    if (!h) return 4;
+    if (c.smoke) {
+        for (int i=0;i<5;++i) {
+            c.command(Radar+i);
+            if (!GetDlgItem(h,Settings)||!GetDlgItem(h,Radar)) return 5;
+        }
+        c.command(Radar); c.command(DemoPlay);
+        c.tick(); c.command(DemoPlay);
+        if (c.live||c.playing||c.previewOut||!GetDlgItem(h,Action)) return 6;
+        DestroyWindow(h);
+        return 0;
+    }
+    if (args!=L"--tray" || !c.trayAdded) ShowWindow(h,SW_SHOWNORMAL);
+    MSG msg{};
+    while (GetMessageW(&msg,nullptr,0,0)>0) {
+        if (msg.message==WM_KEYDOWN && IsWindowEnabled(h) && (msg.hwnd==h||IsChild(h,msg.hwnd))) {
+            if (GetKeyState(VK_CONTROL)<0) {
+                if (msg.wParam=='Q') {c.command(Exit);continue;}
+                if (msg.wParam==VK_OEM_COMMA) {c.command(Settings);continue;}
+                if (msg.wParam>='1'&&msg.wParam<='5') {c.command(Radar+int(msg.wParam-'1'));continue;}
+            }
+            if (msg.wParam==VK_ESCAPE && c.editing) {c.command(CancelEdit);continue;}
+            if (msg.wParam==VK_RETURN) {
+                if (msg.hwnd==c.input) {c.command(ProfileSave);continue;}
+                if (c.elements.contains(GetDlgCtrlID(msg.hwnd))) {
+                    SendMessageW(msg.hwnd,BM_CLICK,0,0); continue;
+                }
+            }
+        }
+        if (!IsDialogMessageW(h,&msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    return int(msg.wParam);
+}
+}
+
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int) {
+    if (FAILED(RoInitialize(RO_INIT_SINGLETHREADED))) return 1;
+    int code=1;
+    try { code=radar::run(instance,args); }
+    catch (...) { if (wcscmp(args,L"--smoke-test")) MessageBoxW(nullptr,L"TruongRadar could not start.",L"TruongRadar",MB_OK|MB_ICONERROR); }
+    RoUninitialize();
+    return code;
+}

@@ -1,0 +1,26 @@
+#pragma once
+#include "model.h"
+#include <vector>
+
+namespace radar {
+struct Profile {
+    std::wstring name = L"Default", device, sourceName, monitor, companionMonitor;
+    Options view;
+    int mode = 0, gain = 100, trail = 180, destination = 0, coverage = 0;
+    bool application = true;
+};
+
+struct Config {
+    std::vector<Profile> profiles{Profile{}};
+    int active = 0, theme = 0, rate = 60, hotkey = 1, page = 0;
+    int left = CW_USEDEFAULT, top = CW_USEDEFAULT;
+    bool tray = true;
+    Profile& profile() { return profiles.at(active); }
+};
+
+std::wstring dataFolder();
+bool save(const Config& data);
+Config load();
+bool startupEnabled();
+bool setStartup(bool enable);
+}

@@ -1,0 +1,161 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+namespace radar::audio {
+
+// Mixing and sample conversion are independent of COM and the display clock.
+enum class Encoding { U8, S16, S24, S32, F32, F64 };
+
+inline float readSample(const unsigned char* bytes, Encoding type) noexcept {
+    switch (type) {
+    case Encoding::U8: return (bytes[0] - 128) / 128.0f;
+    case Encoding::S16: {
+        int16_t value;
+        std::memcpy(&value, bytes, sizeof value);
+        return value / 32768.0f;
+    }
+    case Encoding::S24: {
+        const int value = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
+        return ((value ^ 0x800000) - 0x800000) / 8388608.0f;
+    }
+    case Encoding::S32: {
+        int32_t value;
+        std::memcpy(&value, bytes, sizeof value);
+        return static_cast<float>(value) / 2147483648.0f;
+    }
+    case Encoding::F32: {
+        float value;
+        std::memcpy(&value, bytes, sizeof value);
+        return std::isfinite(value) ? std::clamp(value, -1.f, 1.f) : 0.f;
+    }
+    case Encoding::F64: {
+        double value;
+        std::memcpy(&value, bytes, sizeof value);
+        return std::isfinite(value) ? static_cast<float>(std::clamp(value, -1., 1.)) : 0.f;
+    }
+    }
+    return 0.f;
+}
+
+struct Cues {
+    std::array<float, 9> level{}, accent{};
+
+    void include(const Cues& other) noexcept {
+        for (size_t i = 0; i < level.size(); ++i) {
+            level[i] = std::max(level[i], other.level[i]);
+            accent[i] = std::max(accent[i], other.accent[i]);
+        }
+    }
+};
+
+// Only use discrete horizontal speakers. Windows interleaves channels from the
+// lowest set bit upwards. Side 5.1 and rear 5.1 do not share a channel order.
+inline int sector(unsigned channels, uint32_t mask, unsigned channel) noexcept {
+    if (channels <= 1 || channel >= channels) return 8;
+    if (channels == 2) {
+        if (mask == 0 || mask == 3 || mask == 0x600) return channel == 0 ? 7 : 3;
+        return 8;
+    }
+    if (std::popcount(mask) != static_cast<int>(channels)) return 8;
+    for (unsigned i = 0; i < channel; ++i) mask &= mask - 1;
+    switch (mask & (0u - mask)) {
+    case 0x001: return 0; // front left
+    case 0x002: return 2; // front right
+    case 0x004: return 1; // front center
+    case 0x010: return 6; // rear left
+    case 0x020: return 4; // rear right
+    case 0x100: return 5; // rear center
+    case 0x200: return 7; // side left
+    case 0x400: return 3; // side right
+    default: return 8;    // bass effects, height or unrecognized position
+    }
+}
+
+class Analyzer {
+    struct Channel {
+        float low{}, belowHigh{};
+        std::array<float, 4> sums{}, previous{};
+        std::array<float, 3> background{};
+    };
+    std::array<Channel, 32> history{};
+    std::array<int, 32> positions{};
+    unsigned channels, hop, count = 0;
+    float lowRate, highRate;
+
+    // A shared -72 to 0 dBFS range keeps a quiet side quiet even during a loud
+    // event on the other side. Background tracking affects only the accent.
+    void measure(int mode, Cues& result) noexcept {
+        result = {};
+        const float scale = 0.5f / static_cast<float>(hop);
+        for (unsigned i = 0; i < channels; ++i) {
+            Channel& c = history[i];
+            const float energy = (c.sums[3] + c.previous[3]) * scale;
+            const float strength = energy > 6.31e-8f
+                ? std::clamp(1.f + std::log10(energy) * (10.f / 72.f), 0.f, 1.f)
+                : 0.f;
+            float rise = 0;
+            for (size_t b = 0; b < 3; ++b) {
+                const float rms = std::sqrt((c.sums[b] + c.previous[b]) * scale);
+                float& base = c.background[b];
+                const float change = (rms - base * 1.35f) / (rms + 0.0008f);
+                rise = std::max(rise, change);
+                base += (rms - base) * (rms > base ? 0.045f : 0.04f);
+                if (base < 1e-12f) base = 0.f;
+            }
+            c.previous = c.sums;
+            c.sums = {};
+            const int index = positions[i];
+            const float weight = mode == 1 ? 0.12f + 0.88f * rise : 1.f;
+            result.level[index] = std::max(result.level[index], strength * weight);
+            if (mode != 2) {
+                result.accent[index] = std::max(result.accent[index], rise * std::min(1.f, 3.f * strength));
+            }
+        }
+    }
+
+public:
+    Analyzer(unsigned rate, unsigned channelCount, uint32_t mask) noexcept
+        : channels(std::min(channelCount, 32u)), hop(std::max(1u, (rate + 62) / 125)) {
+        const float radians = 6.2831853f / static_cast<float>(std::max(1u, rate));
+        lowRate = 1.f - std::exp(-180.f * radians);
+        highRate = 1.f - std::exp(-2400.f * radians);
+        for (unsigned i = 0; i < channels; ++i)
+            positions[i] = sector(channels, mask, i);
+    }
+
+    void reset() noexcept {
+        history = {};
+        count = 0;
+    }
+
+    // Two 8 ms blocks form a sliding 16 ms window. Each input frame is consumed
+    // once, so arbitrary WASAPI packet boundaries produce the same result.
+    bool push(const float* samples, int mode, Cues& result) noexcept {
+        for (unsigned i = 0; i < channels; ++i) {
+            Channel& c = history[i];
+            const float sample = samples[i];
+            c.low += (sample - c.low) * lowRate;
+            c.belowHigh += (sample - c.belowHigh) * highRate;
+            if (std::abs(c.low) < 1e-15f) c.low = 0.f;
+            if (std::abs(c.belowHigh) < 1e-15f) c.belowHigh = 0.f;
+            const float middle = c.belowHigh - c.low;
+            const float high = sample - c.belowHigh;
+            c.sums[0] += c.low * c.low;
+            c.sums[1] += middle * middle;
+            c.sums[2] += high * high;
+            c.sums[3] += sample * sample;
+        }
+        if (++count < hop) return false;
+        count = 0;
+        measure(mode, result);
+        return true;
+    }
+};
+
+} // namespace radar::audio
