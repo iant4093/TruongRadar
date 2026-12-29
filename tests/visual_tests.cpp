@@ -489,6 +489,67 @@ void overlayPixelTests(HWND owner, LONG left, bool large) {
     check(blank(), "failed input clears all strips");
 }
 
+void clearSideOverlayTests(HWND owner, LONG left) {
+    const RECT area{left, 0, left + width, height};
+    Image image;
+    Profile profile;
+    profile.mode = 3;
+    profile.trail = 700;
+    profile.gain = 250;
+    profile.view.emphasis = 3;
+    for (int style : {0, 1, 2}) {
+        profile.view.style = style;
+        Visual overlay;
+        overlay.show(owner, area, false, profile.view);
+        // The mini radar has its own center near a corner of the screen.
+        // Locate it using the neutral ring, independently of the layout code.
+        Frame neutral;
+        neutral.running = true;
+        neutral.channels = 2;
+        neutral.mask = 3;
+        neutral.level[8] = 1.f;
+        overlay.update(neutral, profile.view, profile.coverage);
+        overlayPixels(image, area);
+        int lo = width, hi = -1;
+        for (int i = 0; i < width * height; ++i) {
+            if (!(image.data[i] >> 24)) continue;
+            lo = std::min(lo, i % width);
+            hi = std::max(hi, i % width);
+        }
+        check(hi > lo, "visible center reference");
+        const int center = (lo + hi + 1) / 2;
+        audio::Analyzer analyzer(48000, 2, 3);
+        Envelope envelope;
+        uint64_t now = 0;
+        auto submit = [&](float l, float r) {
+            const float pair[]{l, r};
+            audio::Cues current, peaks;
+            for (int i = 0; i < 768; ++i)
+                if (analyzer.push(pair, profile.mode, current)) peaks.include(current);
+            Frame input;
+            input.running = true;
+            input.channels = 2;
+            input.mask = 3;
+            input.level = peaks.level;
+            input.accent = peaks.accent;
+            input.side = peaks.side;
+            overlay.update(envelope.update(input, profile, now += 16), profile.view, profile.coverage);
+            overlayPixels(image, area);
+            int illuminated = 0;
+            for (int i = 0; i < width * height; ++i)
+                if (image.data[i] >> 24) illuminated |= (i % width < center) ? 1 : 2;
+            return illuminated;
+        };
+        check(submit(.25f, .25f) == 0, "equal stereo leaves every overlay pixel transparent");
+        check(submit(.4f, .1f) == 1, "clear left lights only the left half");
+        check(submit(.1f, .4f) == 2, "clear right replaces all left pixels without a trail");
+        submit(.25f, .25f); // the first overlapping 16 ms window still contains the right cue
+        check(submit(.25f, .25f) == 0, "equal stereo clears the old direction despite gain and persistence");
+        check(submit(.28f, .25f) == 0, "a small imbalance stays dark");
+    }
+    std::puts("PASS  Clear side PCM to overlay pixels across all three styles");
+}
+
 void windowTests() {
     HWND owner = CreateWindowExW(0, L"STATIC", L"Test owner", 0, 0, 0, 1, 1, HWND_MESSAGE,
                                  nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -498,6 +559,7 @@ void windowTests() {
     const LONG left = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 40;
     const RECT virtualBounds{left, 0, left + 1920, 1080};
     for (bool large : {false, true}) overlayPixelTests(owner, left, large);
+    clearSideOverlayTests(owner, left);
     statusTests(owner, virtualBounds);
     Frame frame;
     frame.running = true;
