@@ -925,6 +925,10 @@ struct Visual::Impl {
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         switch (msg) {
+        case WM_PRINTCLIENT:
+            // A caller-supplied DC cannot be the window's swap chain.
+            if (wp) self->paintPanel(hwnd,reinterpret_cast<HDC>(wp),true);
+            return 0;
         case WM_ENTERMENULOOP: case WM_EXITMENULOOP:
         case WM_ENTERSIZEMOVE: case WM_EXITSIZEMOVE:
             if (self->companion && self->owner) {
@@ -1043,12 +1047,19 @@ struct Visual::Impl {
         if (SUCCEEDED(buffer->EndDraw())) buffer->GetBitmap(&backdrop);
     }
 
-    void paintPanel(HWND hwnd, HDC dc) {
+    void paintPanel(HWND hwnd, HDC dc, bool printing=false) {
         RECT r{};
         if (!GetClientRect(hwnd, &r) || IsRectEmpty(&r)) return;
         const auto view=preview?View::Preview:View::Companion;
         const auto box = layout(static_cast<float>(r.right), static_cast<float>(r.bottom),
                                 view, static_cast<float>(GetDpiForWindow(hwnd)), opts);
+        if (printing) {
+            if (!paintSoftwarePanel(dc,r,box,view)) {
+                discardBackdrop();
+                drawDC(dc,r,box,frame,opts,view);
+            }
+            return;
+        }
         if (!target && !softwarePanel && graphics().factory) {
             auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_HARDWARE);
             props.dpiX = props.dpiY = 96;
@@ -1059,6 +1070,10 @@ struct Visual::Impl {
             softwarePanel=FAILED(graphics().factory->CreateHwndRenderTarget(props,windowProps,&target));
         }
         if (softwarePanel) {
+#ifndef TRUONGRADAR_BENCHMARK
+            RECT clip{};
+            if (GetClipBox(dc,&clip)==NULLREGION) return;
+#endif
             if (paintSoftwarePanel(dc,r,box,view)) {
                 panelDeferred=false;
                 return;

@@ -550,6 +550,51 @@ void clearSideOverlayTests(HWND owner, LONG left) {
     std::puts("PASS  Clear side PCM to overlay pixels across all three styles");
 }
 
+// WM_PRINTCLIENT uses the CPU path even on systems with graphics acceleration.
+// Render the app's client area into memory without sampling the desktop.
+void panelPixelTests(Visual& panel, bool caption) {
+    Image image;
+    const auto window = panel.handle();
+    RECT r{};
+    check(GetClientRect(window, &r) && !IsRectEmpty(&r), "panel bounds");
+    Options opts;
+    Frame frame;
+    frame.running = true;
+    frame.channels = 2;
+    frame.mask = 3;
+    frame.status = L"Live";
+    auto pixels = [&] {
+        panel.update(frame, opts);
+        std::fill_n(image.data, width * height, 0u);
+        SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(image.dc), PRF_CLIENT);
+        GdiFlush();
+        check(std::any_of(image.data,image.data + width * height,
+              [&](DWORD px) { return (px & 0xffffff) == image.background; }), "opaque panel backdrop");
+        return std::vector<DWORD>(image.data, image.data + width * height);
+    };
+    for (int style : {0, 1, 2}) {
+        opts.style = style;
+        const auto quiet = pixels();
+        frame.level[7] = .86f;
+        const auto left = pixels();
+        check(left != quiet, "panel displays a left cue");
+        frame.level[7] = 0;
+        frame.level[3] = .86f;
+        const auto right = pixels();
+        check(right != left && (r.right > width || right != quiet), "panel replaces a left cue with a right cue");
+        frame.level[3] = 0;
+        check(pixels() == quiet, "panel restores the original guides after the final cue");
+        frame.status = L"Waiting for sound";
+        const auto waiting = pixels();
+        if (r.bottom <= height && r.right <= width)
+            check((waiting != quiet) == caption, "only the companion draws a changing caption");
+        frame.status = L"Live";
+        check(pixels() == quiet, "caption changes leave no old glyphs");
+        SendMessageW(window, WM_SYSCOLORCHANGE, 0, 0);
+        check(pixels() == quiet, "rebuilt guides and caption match at the same palette");
+    }
+}
+
 void windowTests() {
     HWND owner = CreateWindowExW(0, L"STATIC", L"Test owner", 0, 0, 0, 1, 1, HWND_MESSAGE,
                                  nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -601,6 +646,11 @@ void windowTests() {
     GetWindowRect(pane, &current);
     SetWindowPos(pane, nullptr, current.left, current.top, 386, 329, SWP_NOZORDER | SWP_NOACTIVATE);
     GetWindowRect(pane, &current);
+    panelPixelTests(companion, true);
+    Visual preview;
+    preview.showPreview(pane, {0,0,width,height}, {});
+    panelPixelTests(preview, false);
+    preview.hide();
     SendMessageW(pane, WM_CLOSE, 0, 0);
     MSG msg{};
     check(!companion.visible() && IsWindow(owner) && overlay.visible(), "independent close");
