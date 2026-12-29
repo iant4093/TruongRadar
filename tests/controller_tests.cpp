@@ -79,10 +79,23 @@ static void exercise(Controller& c) {
     assert(c.suspended && !c.capture.frame().running);
     click(Action);
     assert(!c.live && !c.suspended);
-    c.screenChange();
-    assert(!c.live);
-    click(Appearance); c.p().view.style=2; click(ResetStyle);
-    assert(c.p().view.style==0);
+    // A display change or suspend must tear down all cues. Resuming must
+    // never implicitly restore capture, including while using the demo.
+    click(DemoOut);
+    assert(c.previewOut && c.overlay.handle());
+    SendMessageW(h,WM_DISPLAYCHANGE,32,0);
+    assert(!c.live && !c.previewOut && !c.overlay.handle());
+    click(DemoOut);
+    assert(c.previewOut && c.overlay.handle());
+    SendMessageW(h,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+    SendMessageW(h,WM_POWERBROADCAST,PBT_APMRESUMEAUTOMATIC,0);
+    assert(!c.live && !c.previewOut && !c.overlay.handle() && !c.capture.frame().running);
+    click(Appearance);
+    click(ControlStatus);
+    assert(c.p().view.indicator);
+    assert(save(c.config) && load().profile().view.indicator);
+    c.p().view.style=2; click(ResetStyle);
+    assert(c.p().view.style==0 && !c.p().view.indicator);
     assert(save(c.config));
     assert(load().profile().name==L"Second");
 }

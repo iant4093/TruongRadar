@@ -1,4 +1,6 @@
 #include "visual.h"
+#include "check.h"
+#include "signal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -6,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <vector>
 
 using namespace radar;
 namespace {
@@ -129,6 +132,64 @@ void pixelTests() {
     drawPreview(bitmap.dc, {10, 20, 220, 130}, {}, {});
     GdiFlush();
     check(bitmap.data[0] == 0x123456, "inset preview leaves parent untouched");
+}
+
+// The speaker order here is an independent expectation for the Windows mask.
+// Exercise the real calibration signal through analysis, coverage, smoothing and
+// rendered pixels. No audio device opens and no desktop pixels are sampled.
+void channelToPixelTests() {
+    struct Route { DWORD mask; unsigned count; int sector[8]; };
+    constexpr Route routes[]{
+        {0x004, 1, {8}},
+        {0x003, 2, {7, 3}},
+        {0x03f, 6, {0, 2, 1, 8, 6, 4}},
+        {0x60f, 6, {0, 2, 1, 8, 7, 3}},
+        {0x63f, 8, {0, 2, 1, 8, 6, 4, 7, 3}}
+    };
+    constexpr int lateral[]{7, 8, 3, 3, 3, 8, 7, 7, 8};
+    constexpr int dx[]{-1, 0, 1, 1, 1, 0, -1, -1, 0};
+    constexpr int dy[]{-1, -1, -1, 0, 1, 1, 1, 0, 0};
+    auto sign = [](double d) { return (d > 4) - (d < -4); };
+    Image image;
+    constexpr unsigned rate = 48000;
+    int checked = 0;
+    for (int style = 0; style < 3; ++style) {
+        Profile profile;
+        profile.view.style = style;
+        Frame neutral;
+        neutral.running = true;
+        neutral.level[8] = 1.f;
+        double cx{}, cy{};
+        check(image.draw(neutral, profile.view, &cx, &cy) > 0, "neutral activity visible");
+        for (auto& route : routes) {
+            std::vector<float> samples(rate / 5 * route.count);
+            for (unsigned ch = 0; ch < route.count; ++ch) {
+                channelCheck::makePulse(samples.data(), rate, route.count, route.mask, ch);
+                audio::Analyzer analyzer(rate, route.count, route.mask);
+                audio::Cues current, peaks;
+                for (size_t i = 0; i < samples.size(); i += route.count)
+                    if (analyzer.push(samples.data() + i, profile.mode, current)) peaks.include(current);
+                Frame input;
+                input.running = true;
+                input.channels = static_cast<int>(route.count);
+                input.mask = route.mask;
+                input.level = peaks.level;
+                input.accent = peaks.accent;
+                for (int mode : {0, 1, 2}) {
+                    profile.coverage = mode;
+                    const Frame out = Envelope{}.update(input, profile, 1200);
+                    const int sector = route.sector[ch];
+                    const int expected = mode == 2 ? 8 : mode == 0 ? lateral[sector] : sector;
+                    double x{}, y{};
+                    check(image.draw(out, profile.view, &x, &y) > 0, "signal reached pixels");
+                    check(sign(x - cx) == dx[expected] && sign(y - cy) == dy[expected],
+                          "speaker signal matches expected visual direction");
+                    ++checked;
+                }
+            }
+        }
+    }
+    std::printf("PASS  %d silent channel-to-pixel comparisons across three displays and coverage modes\n", checked);
 }
 
 // Inspect this test thread's own status window, never any game window.
@@ -305,6 +366,7 @@ int wmain() {
         (L"TruongRadar-visual-" + std::to_wstring(GetCurrentProcessId()));
     check(SetEnvironmentVariableW(L"TRUONGRADAR_TEST_DIR", testDir.c_str()) != 0, "test settings");
     pixelTests();
+    channelToPixelTests();
     windowTests();
     std::filesystem::remove(testDir / L"companion.bin");
     std::filesystem::remove(testDir);
