@@ -58,8 +58,22 @@ try {
             $exe = Join-Path $obj ($testFile.BaseName + '.exe')
             & cl.exe @flags $testFile.FullName @shared "/Fe$exe" /link /MANIFEST:EMBED /MANIFESTINPUT:assets\app.manifest @link
             if ($LASTEXITCODE) { throw "Build failed for $exe" }
-            & $exe
-            if ($LASTEXITCODE) { throw "Test failed for $exe" }
+            # A modal Windows error or blocked message loop should identify
+            # the failing suite without exhausting the entire build timeout.
+            $info = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $exe).Path)
+            $info.UseShellExecute = $false
+            $info.WorkingDirectory = $PSScriptRoot
+            $process = [Diagnostics.Process]::Start($info)
+            try {
+                if (!$process.WaitForExit(90000)) {
+                    $process.Kill($true)
+                    $process.WaitForExit()
+                    throw "Test timed out after 90 seconds for $exe"
+                }
+                if ($process.ExitCode) { throw "Test failed for $exe ($($process.ExitCode))" }
+            } finally {
+                $process.Dispose()
+            }
         }
         $process = Start-Process -FilePath (Join-Path $PSScriptRoot 'dist\TruongRadar.exe') -ArgumentList '--smoke-test' -PassThru -WindowStyle Hidden
         if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'Smoke test timed out' }

@@ -20,6 +20,7 @@ struct Config {
     bool readOnly = false;
     bool operator==(const Config&) const = default;
     Profile& profile() { return profiles.at(active); }
+    const Profile& profile() const { return profiles.at(active); }
 };
 
 std::wstring dataFolder();

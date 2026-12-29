@@ -75,6 +75,7 @@ public:
     int left=224, content=780, mid=660, end=994, btm=622;
     UINT trayRestart=RegisterWindowMessageW(L"TaskbarCreated");
     Profile& p(){return config.profile();}
+    const Profile& p() const {return config.profile();}
     Options opts() {
         Options o=p().view;
         o.reduced |= reduced;
@@ -102,11 +103,11 @@ public:
         stop();
         return false;
     }
-    wstring source() {
+    wstring source() const {
         if (p().application) return p().sourceName.empty()?L"Choose a game or app":p().sourceName;
         return p().device.empty()?L"All audio · Default output":p().sourceName;
     }
-    wstring status() {
+    wstring status() const {
         if (previewOut) return L"Demo on display";
         if (!live) return L"Paused";
         if (suspended) return L"View hidden";
@@ -147,7 +148,7 @@ public:
         return L"TruongRadar · "+status()+L"\n"+(!live&&!previewOut&&!note.empty()?note:source());
     }
     void tray(UINT op) {
-        if (smoke) return;
+        if (smoke || (op!=NIM_ADD && !trayAdded)) return;
         NOTIFYICONDATAW ni{sizeof(NOTIFYICONDATAW)};
         ni.hWnd=hwnd; ni.uID=1;
         ni.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
