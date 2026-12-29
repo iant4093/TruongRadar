@@ -65,6 +65,24 @@ jobs:
             throw "Expected a native Windows $env:TARGET_ARCH runner."
           }
           ./build.ps1 -Arch $env:TARGET_ARCH -Test
+      - name: Compare the default and bitmap panel paths on the same runner
+        if: github.event_name == 'workflow_dispatch' && inputs.benchmark
+        run: |
+          $exe = "./build/$env:TARGET_ARCH/benchmark/performance.exe"
+          $rows = foreach ($path in 'Auto','Bitmap') {
+            if ($path -eq 'Bitmap') { $env:TRUONGRADAR_BENCHMARK_BITMAP = '1' }
+            $csv = & $exe 12 60 0 1 2 0 3 8 1080
+            if ($LASTEXITCODE) { throw "Panel comparison failed" }
+            $csv | ConvertFrom-Csv | Select-Object @{n='selection';e={$path}},*
+          }
+          $rows | Export-Csv -NoTypeInformation -Path panels.csv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch' && inputs.benchmark
+        with:
+          name: panel-check-${{ matrix.arch }}
+          path: panels.csv
+          if-no-files-found: error
+          retention-days: 14
       - name: Measure all display modes and responses
         if: github.event_name == 'workflow_dispatch' && inputs.benchmark
         run: |

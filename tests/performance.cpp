@@ -171,10 +171,11 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
     const double active=paced?elapsed:count*1000./hz;
     // Unpaced replay reports CPU per frame projected to the target rate.
     // Paced runs use the measured wall interval, including waits.
-    std::printf("%s,%d,%d,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%d,%ld,%d,%d\n",
+    std::printf("%s,%d,%d,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%d,%ld,%d,%d,%d\n",
         paced?"paced":"replay",hz,channels,dest,style,mode,preview?1:0,
         cpu*100./(active*cpus),workCycles/1.e6/count,wall[count/2],wall[count*95/100],
-        gap[count*95/100],1000.*count/elapsed,late,area.bottom-area.top,large?1:0,seconds);
+        gap[count*95/100],1000.*count/elapsed,late,area.bottom-area.top,large?1:0,seconds,
+        work.window.usesBitmapPanel()+work.preview.usesBitmapPanel());
     std::fflush(stdout);
 }
 }
@@ -198,7 +199,7 @@ int wmain(int argc,wchar_t** argv) {
     const LONG left=GetSystemMetrics(SM_XVIRTUALSCREEN)+GetSystemMetrics(SM_CXVIRTUALSCREEN)+512;
     RECT area{left,0,left+height*16/9,height};
     require(!MonitorFromRect(&area,MONITOR_DEFAULTTONULL));
-    std::puts("timing,hz,channels,destination,style,response,preview,cpu_pct,mcycles_per_frame,median_ms,p95_ms,p95_gap_ms,hz_observed,submit_over_budget,height,large,seconds");
+    std::puts("timing,hz,channels,destination,style,response,preview,cpu_pct,mcycles_per_frame,median_ms,p95_ms,p95_gap_ms,hz_observed,submit_over_budget,height,large,seconds,bitmap_panels");
     for (int count : {1,2,6,8}) if (!channels||count==channels)
         for (int d : {0,1,2}) if (destination<0||d==destination)
             for (int s : {0,1,2}) if (style<0||s==style)

@@ -25,6 +25,9 @@ public:
     void captureLost();
     void hide();
     bool visible() const;
+#ifdef TRUONGRADAR_BENCHMARK
+    bool usesBitmapPanel() const;
+#endif
     HWND handle() const;
 
 private:

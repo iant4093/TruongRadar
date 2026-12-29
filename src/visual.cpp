@@ -4,6 +4,7 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
+#include <dxgi.h>
 #include <shlobj.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -17,6 +18,7 @@
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -38,6 +40,21 @@ bool contrastTheme() {
     HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW), 0, nullptr};
     return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) &&
         (contrast.dwFlags & HCF_HIGHCONTRASTON);
+}
+
+// A Direct2D window target can succeed with a software graphics adapter.
+// Prefer the cached CPU path there. If DXGI cannot tell, let Direct2D decide.
+bool hasGraphicsAdapter() {
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return true;
+    for (UINT i=0; ; ++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        const HRESULT result=factory->EnumAdapters1(i,&adapter);
+        if (result==DXGI_ERROR_NOT_FOUND) return false;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(result) || FAILED(adapter->GetDesc1(&desc))) return true;
+        if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) return true;
+    }
 }
 
 float unit(float value) {
@@ -1073,7 +1090,13 @@ struct Visual::Impl {
             // monitor's refresh while the overlay is on another display.
             const auto windowProps = D2D1::HwndRenderTargetProperties(
                 hwnd, D2D1::SizeU(r.right, r.bottom), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
-            softwarePanel=FAILED(graphics().factory->CreateHwndRenderTarget(props,windowProps,&target));
+            static const bool accelerated=hasGraphicsAdapter()
+#ifdef TRUONGRADAR_BENCHMARK
+                && !GetEnvironmentVariableW(L"TRUONGRADAR_BENCHMARK_BITMAP",nullptr,0)
+#endif
+                ;
+            softwarePanel=!accelerated ||
+                FAILED(graphics().factory->CreateHwndRenderTarget(props,windowProps,&target));
         }
         if (softwarePanel) {
 #ifndef TRUONGRADAR_BENCHMARK
@@ -1286,6 +1309,9 @@ Visual::Visual() : impl_(std::make_unique<Impl>()) {}
 Visual::~Visual() { hide(); }
 HWND Visual::handle() const { return impl_->window; }
 bool Visual::visible() const { return handle() && IsWindowVisible(handle()); }
+#ifdef TRUONGRADAR_BENCHMARK
+bool Visual::usesBitmapPanel() const { return impl_->softwarePanel && impl_->panel.bits; }
+#endif
 void Visual::hide() { impl_->close(); }
 
 void Visual::captureLost() {
