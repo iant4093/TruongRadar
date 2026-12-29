@@ -12,6 +12,7 @@
 #include <fstream>
 #include <numbers>
 #include <utility>
+#include <vector>
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -362,17 +363,26 @@ void paintCues(auto& cv, const Layout& box, const Frame& frame, const Options& o
     }
 }
 
+std::wstring panelLabel(const Frame& frame) {
+    if (frame.failed) return L"Capture lost";
+    if (!frame.status.empty()) return frame.status;
+    if (!frame.running) return L"Paused";
+    return active(frame) ? L"Live" : L"Live   \u00b7   Quiet";
+}
+
 void scene(Canvas& cv, const Layout& box, const Frame& frame, const Options& o, View view,
-           ID2D1Bitmap* backdrop=nullptr) {
+           ID2D1Bitmap* backdrop=nullptr, bool captionOnly=false) {
     const bool overlay = view == View::Overlay;
     const auto background = box.highContrast ? tint(GetSysColor(COLOR_WINDOW)) : ink(0x101214);
-    if (backdrop) {
+    if (captionOnly) {
+        cv.target->Clear(ink(0, 0.f));
+    } else if (backdrop) {
         cv.target->DrawBitmap(backdrop, nullptr, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
     } else {
         cv.target->Clear(overlay ? ink(0, 0.f) : background);
         if (!overlay) reference(cv, box, o.style);
     }
-    paintCues(cv, box, frame, o);
+    if (!captionOnly) paintCues(cv, box, frame, o);
     if (view == View::Companion) {
         const float size = std::clamp(14.f * box.scale, 11.f, 36.f);
         // In edge mode keep the label below the maximum neutral ring. The
@@ -382,9 +392,7 @@ void scene(Canvas& cv, const Layout& box, const Frame& frame, const Options& o, 
             box.h - 22.f * box.scale;
         const auto rect = D2D1::RectF(19.f * box.scale, y - 1.45f * size,
                                       box.w - 19.f * box.scale, y + 1.45f * size);
-        std::wstring label = frame.failed ? L"Capture lost" : frame.status;
-        if (!frame.running && label.empty()) label = L"Paused";
-        if (frame.running && label.empty()) label = active(frame) ? L"Live" : L"Live   \u00b7   Quiet";
+        const auto label = panelLabel(frame);
         auto& gfx = graphics();
         cv.brush->SetColor(box.highContrast ? tint(GetSysColor(COLOR_WINDOWTEXT)) : ink(0xc2c8ca));
         if (auto* text = gfx.statusLayout(label, size, rect.right - rect.left, rect.bottom - rect.top)) {
@@ -397,14 +405,14 @@ void scene(Canvas& cv, const Layout& box, const Frame& frame, const Options& o, 
 }
 
 bool drawDC(HDC dc, const RECT& rect, const Layout& box, const Frame& frame,
-            const Options& opts, View view, float offsetX = 0, float offsetY = 0) {
+            const Options& opts, View view, bool captionOnly = false) {
     auto& gfx = graphics();
     auto* target = gfx.bind(dc, rect);
     Canvas cv(target);
     if (!cv.brush) return false;
     target->BeginDraw();
-    target->SetTransform(D2D1::Matrix3x2F::Translation(-offsetX, -offsetY));
-    scene(cv, box, frame, opts, view);
+    target->SetTransform(D2D1::Matrix3x2F::Identity());
+    scene(cv, box, frame, opts, view, nullptr, captionOnly);
     const HRESULT hr = target->EndDraw();
     if (FAILED(hr)) gfx.dc.Reset();
     return SUCCEEDED(hr);
@@ -846,6 +854,13 @@ struct Visual::Impl {
     ComPtr<ID2D1HwndRenderTarget> target;
     ComPtr<ID2D1Bitmap> backdrop;
     bool cacheAttempted{};
+    // Small panels without hardware acceleration can draw their moving cues
+    // directly into an opaque bitmap using the layered overlay rasterizer.
+    Layer guides, panel;
+    struct GlyphPixel { unsigned index; DWORD value; };
+    std::vector<GlyphPixel> glyphs;
+    std::wstring caption;
+    bool softwarePanel{};
     RECT screen{}, normal{};
     UINT savedDpi{};
     bool companion{}, preview{}, retry{}, refreshPending{}, panelDeferred{};
@@ -970,6 +985,46 @@ struct Visual::Impl {
     void discardBackdrop() {
         backdrop.Reset();
         cacheAttempted=false;
+        guides.release();
+        panel.release();
+        glyphs.clear();
+        caption.clear();
+        softwarePanel=false;
+    }
+
+    bool paintSoftwarePanel(HDC dc, const RECT& r, const Layout& box, View view) {
+        const SIZE size{r.right, r.bottom};
+        const auto count=static_cast<size_t>(size.cx)*size.cy;
+        // Two top-down bitmaps, 8 MiB combined at the upper bound.
+        if (count>1048576) return false;
+        if (!guides.dc || guides.size.cx!=size.cx || guides.size.cy!=size.cy) {
+            if (!guides.resize(size) || !panel.resize(size)) return false;
+            // Use the actual panel's layout for the guides, omitting the
+            // caption. Its glyphs are composited above the cues below.
+            if (!drawDC(guides.dc,r,box,{},opts,View::Preview)) return false;
+            GdiFlush();
+            caption.clear();
+            glyphs.clear();
+        }
+        if (view==View::Companion) {
+            const auto label=panelLabel(frame);
+            if (label!=caption) {
+                if (!drawDC(panel.dc,r,box,frame,opts,view,true)) return false;
+                GdiFlush();
+                glyphs.clear();
+                for (unsigned i=0; i<count; ++i) {
+                    if (panel.bits[i]>>24) glyphs.push_back({i,panel.bits[i]});
+                }
+                caption=label;
+            }
+        }
+        std::copy_n(guides.bits,count,panel.bits);
+        OverlayCanvas cv{panel.bits,static_cast<int>(size.cx),static_cast<int>(size.cy),{}};
+        paintCues(cv,box,frame,opts);
+        for (const auto pixel:glyphs) cv.span(panel.bits+pixel.index,1,pixel.value);
+        const bool copied=BitBlt(dc,0,0,size.cx,size.cy,panel.dc,0,0,SRCCOPY)!=FALSE;
+        GdiFlush(); // finish queued reads before the next CPU write to this DIB
+        return copied;
     }
 
     // Grid, guides and tick marks only depend on layout. Drawing them once
@@ -994,14 +1049,28 @@ struct Visual::Impl {
         const auto view=preview?View::Preview:View::Companion;
         const auto box = layout(static_cast<float>(r.right), static_cast<float>(r.bottom),
                                 view, static_cast<float>(GetDpiForWindow(hwnd)), opts);
-        if (!target && graphics().factory) {
-            auto props = D2D1::RenderTargetProperties();
+        if (!target && !softwarePanel && graphics().factory) {
+            auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_HARDWARE);
             props.dpiX = props.dpiY = 96;
             // The app controls the update rate. Avoid waiting for this
             // monitor's refresh while the overlay is on another display.
             const auto windowProps = D2D1::HwndRenderTargetProperties(
                 hwnd, D2D1::SizeU(r.right, r.bottom), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
-            graphics().factory->CreateHwndRenderTarget(props, windowProps, &target);
+            softwarePanel=FAILED(graphics().factory->CreateHwndRenderTarget(props,windowProps,&target));
+        }
+        if (softwarePanel) {
+            if (paintSoftwarePanel(dc,r,box,view)) {
+                panelDeferred=false;
+                return;
+            }
+            // Keep the previous Direct2D fallback for very large panels or
+            // a failed bitmap allocation. Retry hardware after a reset.
+            discardBackdrop();
+            const auto props=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(),96.f,96.f);
+            const auto windowProps=D2D1::HwndRenderTargetProperties(
+                hwnd,D2D1::SizeU(r.right,r.bottom),D2D1_PRESENT_OPTIONS_IMMEDIATELY);
+            graphics().factory->CreateHwndRenderTarget(props,windowProps,&target);
         }
         Canvas cv(target.Get());
         if (cv.brush) {
@@ -1287,7 +1356,7 @@ void Visual::update(const Frame& frame, const Options& opts, int coverage) {
     const bool redraw = v.retry || !sameOptions(opts, v.opts);
     const bool same = frame.running == v.frame.running && frame.failed == v.frame.failed &&
         frame.channels == v.frame.channels &&
-        (!frame.running || (frame.level == v.frame.level && frame.accent == v.frame.accent));
+        (!frame.running || (frame.level == v.frame.level && (opts.reduced || frame.accent == v.frame.accent)));
     if (!redraw && !v.panelDeferred && same && v.frame.status == frame.status && v.frame.mask == frame.mask) return;
     unsigned changed = 0x1ffu;
     if (!v.companion && !v.preview && !redraw && frame.running == v.frame.running &&
