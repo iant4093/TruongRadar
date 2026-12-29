@@ -145,6 +145,17 @@ static void exercise(Controller& c) {
     c.displays=hardware;
     c.p().monitor.clear(); c.p().companionMonitor.clear();
     c.p().destination=0;
+    // Starting from a game with an unresolved profile must not surface
+    // the controls or block the UI thread in the source picker.
+    assert(!IsWindowVisible(h) && c.p().application && c.p().identity.empty());
+    c.smoke=false;
+    SendMessageW(h,WM_HOTKEY,1,0);
+    assert(!IsWindowVisible(h) && !c.live && !c.pid && !c.note.empty());
+    c.p().monitor=L"removed";
+    SendMessageW(h,WM_HOTKEY,1,0);
+    assert(!IsWindowVisible(h) && !c.live && !c.pid && c.note.find(L"display")!=wstring::npos);
+    c.p().monitor.clear();
+    c.smoke=true;
     click(DemoPlay);
     assert(c.playing && !c.live && !c.capture.frame().running);
     click(DemoPlay);

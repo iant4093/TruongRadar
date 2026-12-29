@@ -252,6 +252,7 @@ void statusTests(HWND owner, RECT area) {
     overlay.update(next, opts);
     check(noticeContains(L"Left and right"), "announce initial coverage");
     HWND badge = noticeWindow();
+    const UINT dpi = GetDpiForWindow(badge);
     const LONG_PTR flags = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
     check((GetWindowLongPtrW(badge, GWL_EXSTYLE) & flags) == flags, "status never activates");
     check(SendMessageW(badge, WM_NCHITTEST, 0, 0) == HTTRANSPARENT, "status ignores input");
@@ -318,6 +319,23 @@ void statusTests(HWND owner, RECT area) {
     check(!overlay.visible() && noticeContains(L"Capture lost"), "failed input clears directions");
     overlay.hide();
     check(!noticeWindow(), "shutdown cancels transient immediately");
+
+    // A narrow display at high scaling has fewer logical pixels across.
+    // Keep the full speaker-map notice readable and inside the display.
+    const RECT narrow{area.left, area.top, area.left + MulDiv(180, dpi, 96), area.bottom};
+    overlay.show(owner, narrow, false, opts);
+    next.failed = false;
+    next.channels = 8;
+    next.mask = 0x63f;
+    overlay.update(next, opts, 1);
+    RECT bounds{};
+    const HWND wrapped = noticeWindow();
+    check(wrapped && GetWindowRect(wrapped, &bounds) && noticeContains(L"8 channels"),
+          "narrow notice retains the channel count");
+    check(bounds.left >= narrow.left && bounds.right <= narrow.right &&
+          bounds.top >= narrow.top && bounds.bottom <= narrow.bottom &&
+          bounds.bottom - bounds.top > MulDiv(29, GetDpiForWindow(wrapped), 96),
+          "long status wraps instead of clipping on narrow displays");
 }
 
 // Reassemble only our own offscreen layered windows into a transparent DIB.
@@ -498,7 +516,8 @@ void windowTests() {
         check(overlay.handle() == first && overlay.visible(), "live style changes");
         RECT area{};
         check(GetWindowRect(first, &area) != 0, "read overlay bounds");
-        check(area.bottom - area.top < 500, "bounded alpha surface");
+        check(area.bottom - area.top < MulDiv(500, GetDpiForWindow(first), 96),
+              "bounded alpha surface at the display's DPI");
         overlay.update({}, opts);
     }
     opts.style = 0;

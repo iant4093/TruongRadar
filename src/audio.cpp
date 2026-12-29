@@ -413,12 +413,15 @@ struct Capture::State {
                 QueryPerformanceCounter(&counter);
                 const auto now = static_cast<UINT64>(counter.QuadPart *
                     (10000000. / static_cast<double>(frequency.QuadPart)));
-                const bool stale = timestamp && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)
-                    && now > timestamp + 1200000;
+                const auto start = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || timestamp > now ? 0 : timestamp;
+                const bool stale = start && now - start > 1200000;
                 if (stale || (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) {
                     analyzer.reset();
                     queued.discontinuity();
                 }
+                audio::Cues tail;
+                if (!stale && analyzer.beginPacket(start, frames, preset, tail))
+                    queued.append({}, tail, lastPacket);
                 preset = mode.load(std::memory_order_relaxed);
                 audio::Cues peaks;
                 const bool measured = !stale && analyzer.consume(

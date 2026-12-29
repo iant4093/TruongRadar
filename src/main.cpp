@@ -248,10 +248,10 @@ public:
         layout();
     }
     bool selectSource();
-    void start(bool demoOnly) {
+    void start(bool demoOnly, bool allowSetup=true) {
         if (live||previewOut) { stop(); return; }
         if (!checkDisplays()) {
-            if (!smoke && (IsIconic(hwnd)||!IsWindowVisible(hwnd))) showMain();
+            if (allowSetup && !smoke && (IsIconic(hwnd)||!IsWindowVisible(hwnd))) showMain();
             return;
         }
         if (!demoOnly && p().application && !pid) {
@@ -259,6 +259,13 @@ public:
                 pid=current->pid;
                 selectedCreation=current->created;
             } else {
+                // A global shortcut during gameplay must never activate the
+                // settings window or drop a source picker over another app.
+                if (!allowSetup) {
+                    note=L"Choose a running game in TruongRadar before using the shortcut.";
+                    tray(NIM_MODIFY);
+                    return;
+                }
                 showMain();
                 if (!selectSource()) return;
             }
@@ -347,7 +354,7 @@ public:
     }
     void layout();
     void paint(HDC dc);
-    void command(int id);
+    void command(int id, bool shortcut=false);
     LRESULT handle(UINT msg, WPARAM w, LPARAM l);
     int menu(int id, const vector<wstring>& names, int selected=-1) {
         RECT r{};
@@ -644,7 +651,7 @@ void Controller::saveProfile() {
     cancelEdit();
 }
 
-void Controller::command(int id) {
+void Controller::command(int id, bool shortcut) {
     note.clear();
     if (id>=Radar && id<=Settings) {
         page=id-Radar; guide=false; cancelEdit();
@@ -673,7 +680,7 @@ void Controller::command(int id) {
         if (i>=0 && i!=config.active) {stop(); pid=0; config.active=i;}
         break;
     }
-    case Action: start(false); break;
+    case Action: start(false, !shortcut || GetForegroundWindow()==hwnd); break;
     case BackToRadar: page=0; guide=false; break;
     case DemoOut: if (live) page=2; else start(true); break;
     case Demo:
@@ -882,7 +889,7 @@ LRESULT Controller::handle(UINT msg,WPARAM w,LPARAM l) {
     case WM_ENABLE: modal=!w; timer(); break;
     case Visual::modalMessage: companionModal=w!=0; timer(); return 0;
     case WM_TIMER: if (w==Timer && timerInterval) tick(); return 0;
-    case WM_HOTKEY: if (w==1 && IsWindowEnabled(hwnd)) command(Action); return 0;
+    case WM_HOTKEY: if (w==1 && IsWindowEnabled(hwnd)) command(Action,true); return 0;
     case WM_APP+7:
         if (p().destination==2) {companionClosed=true; companion.hide();}
         else stop();

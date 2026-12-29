@@ -82,6 +82,7 @@ On x64, run the installer for your Windows account. On either architecture, extr
 | Choose display | The saved display is unavailable. Reconnect it or select a new destination on **Radar**. |
 | Quiet | Capture is connected. No recent sound crossed the detection threshold. |
 | View hidden | Switch back to the game or open a live display. Capture pauses automatically while all views are hidden. |
+| Shortcut won't resume | Open TruongRadar from the tray. Check that the game is playing audio and that the saved display is available. Select the source again if needed. |
 | Temporary settings | Open the settings folder from **Settings**. Keep a copy of `settings.json` before renaming it with TruongRadar closed. Reopen the app to start fresh. |
 | Misleading directions | If a mixer expands stereo to surround, use **Left and right**. For mono, use **Activity only**. |
 

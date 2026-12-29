@@ -161,7 +161,8 @@ class Analyzer {
     };
     std::array<Channel, 32> history{};
     std::array<int, 32> positions{};
-    unsigned channels, hop, count = 0;
+    unsigned channels, hop, sampleRate, count = 0;
+    uint64_t expectedStart = 0;
     bool tailRead = false;
     float lowRate, highRate;
 
@@ -310,8 +311,9 @@ class Analyzer {
 
 public:
     Analyzer(unsigned rate, unsigned channelCount, uint32_t mask) noexcept
-        : channels(std::min(channelCount, 32u)), hop(std::max(1u, (rate + 62) / 125)) {
-        const float radians = 6.2831853f / static_cast<float>(std::max(1u, rate));
+        : channels(std::min(channelCount, 32u)), hop(std::max(1u, (rate + 62) / 125)),
+          sampleRate(std::max(1u, rate)) {
+        const float radians = 6.2831853f / static_cast<float>(sampleRate);
         lowRate = 1.f - std::exp(-180.f * radians);
         highRate = 1.f - std::exp(-2400.f * radians);
         for (unsigned i = 0; i < channels; ++i)
@@ -321,6 +323,7 @@ public:
     void reset() noexcept {
         history = {};
         count = 0;
+        expectedStart = 0;
         tailRead = false;
     }
 
@@ -345,6 +348,20 @@ public:
         }
         copy.measure(mode, tail);
         return tail.active();
+    }
+
+    // A pause shorter than the idle reset can still span the entire 16 ms
+    // analysis window. Never mix those old samples into the resumed packet.
+    // Use sample timestamps (100 ns), not delivery times: late contiguous
+    // packets must still join up. Zero means the timestamp was unavailable.
+    bool beginPacket(uint64_t start, unsigned frames, int previousMode, Cues& tail) noexcept {
+        bool emit = false;
+        if (expectedStart && start > expectedStart && start - expectedStart >= 160000) {
+            emit = takeTail(previousMode, tail);
+            reset();
+        }
+        expectedStart = start ? start + (10000000ull * frames + sampleRate / 2) / sampleRate : 0;
+        return emit;
     }
 
     // Two 8 ms blocks form a sliding 16 ms window. Each input frame is consumed

@@ -786,19 +786,25 @@ struct Notice {
         const float scale = dpi / 96.f;
         const LONG margin = std::min<LONG>({MulDiv(52, dpi, 96), width / 10, height / 10});
         const LONG available = std::max(1L, width - 2 * margin);
-        const LONG h = std::min(height - 2 * margin, static_cast<LONG>(MulDiv(29, dpi, 96)));
+        const LONG maxHeight = height - 2 * margin;
+        const float padding = std::min(13.f * scale, (available - 1) * .5f);
         auto& gfx = graphics();
         auto* format = gfx.format(13.f * scale);
         if (!format) return false;
+        // Measure at the actual reading width. A narrow, high-DPI display
+        // can need a second line for the speaker map and channel count.
         ComPtr<IDWriteTextLayout> text;
         if (FAILED(gfx.text->CreateTextLayout(label.c_str(), static_cast<UINT32>(label.size()), format,
-            static_cast<float>(available), static_cast<float>(h), &text))) return false;
-        text->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            available - 2 * padding, static_cast<float>(maxHeight), &text))) return false;
         DWRITE_TEXT_METRICS metrics{};
         if (FAILED(text->GetMetrics(&metrics))) return false;
-        const LONG w = std::min(available, static_cast<LONG>(
+        const bool wrapped = metrics.lineCount > 1;
+        const LONG w = wrapped ? available : std::min(available, static_cast<LONG>(
             std::ceil(std::max(72.f * scale, metrics.width + 26.f * scale))));
-        text->SetMaxWidth(static_cast<float>(w));
+        const LONG h = std::min<LONG>(maxHeight, wrapped ?
+            static_cast<LONG>(std::ceil(metrics.height + 10.f * scale)) : MulDiv(29, dpi, 96));
+        if (!wrapped) text->SetMaxWidth(static_cast<float>(w));
+        text->SetMaxHeight(static_cast<float>(h));
         if (!layer.resize({w, h})) return false;
         auto* target = gfx.bind(layer.dc, RECT{0, 0, w, h});
         Canvas cv(target);
@@ -816,7 +822,7 @@ struct Notice {
         cv.brush->SetColor(high ? foreground : ink(0x899795, .70f));
         target->DrawRoundedRectangle(badge, cv.brush.Get(), scale);
         cv.brush->SetColor(foreground);
-        target->DrawTextLayout({0, 0}, text.Get(), cv.brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        target->DrawTextLayout({wrapped ? padding : 0.f, 0}, text.Get(), cv.brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (FAILED(target->EndDraw())) {
             gfx.dc.Reset();
             return false;

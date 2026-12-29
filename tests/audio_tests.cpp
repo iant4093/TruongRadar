@@ -188,6 +188,44 @@ void idleTail() {
     }
 }
 
+void packetGap() {
+    // A 10 ms packet ends with a strong left impulse after the first 8 ms
+    // hop. A quieter right-only packet starts after a 60 ms hole in audio.
+    constexpr uint64_t start = 10000000, next = start + 100000;
+    for (unsigned channels : {2u, 6u, 8u}) {
+        const unsigned mask = channels == 2 ? 3 : channels == 6 ? 0x3f : 0x63f;
+        const int left = channels == 2 ? 7 : 0, right = channels == 2 ? 3 : 2;
+        std::vector<float> first(480 * channels), second(480 * channels);
+        for (unsigned i = 384; i < 480; ++i) first[i * channels] = .5f;
+        for (unsigned i = 0; i < 480; ++i) second[i * channels + 1] = .05f;
+        const auto* a = reinterpret_cast<const unsigned char*>(first.data());
+        const auto* b = reinterpret_cast<const unsigned char*>(second.data());
+        Analyzer analyzer(48000, channels, mask);
+        Cues current, peaks, tail;
+        check(!analyzer.beginPacket(start, 480, 0, tail), "first packet has no previous tail");
+        analyzer.consume(a, 480, Encoding::F32, 4, 0, current, peaks);
+        auto pending = analyzer;
+        check(analyzer.takeTail(0, tail) && tail.level[left] > .7f, "left tail reported during idle");
+        check(!analyzer.beginPacket(next + 600000, 480, 0, tail), "resume never reissues the tail");
+        analyzer.consume(b, 480, Encoding::F32, 4, 0, current, peaks);
+        check(!peaks.level[left] && !peaks.accent[left] && peaks.level[right] > .5f,
+              "sample-time gap cannot make the previous side dominate a new sound");
+        // The next packet can arrive before the idle timer runs. Preserve its
+        // predecessor's unheard tail separately, at the original packet time.
+        auto delayed = pending;
+        check(pending.beginPacket(next + 160000, 480, 0, tail) && tail.level[left] > .7f,
+              "gap keeps an unreported impulse");
+        for (const uint64_t stamp : {next, uint64_t{0}}) {
+            auto contiguous = delayed;
+            check(!contiguous.beginPacket(stamp, 480, 0, tail), "no invented gap");
+            peaks = {};
+            contiguous.consume(b, 480, Encoding::F32, 4, 0, current, peaks);
+            check(peaks.level[left] > .7f && peaks.level[right] > .5f,
+                  "late contiguous or untimestamped audio retains overlapping sounds");
+        }
+    }
+}
+
 void layout(unsigned rate, uint32_t mask, std::initializer_list<int> expected) {
     const unsigned count = static_cast<unsigned>(expected.size());
     unsigned channel = 0;
@@ -435,6 +473,7 @@ int wmain(int argc, wchar_t** argv) {
     sampleFormats();
     stalledReader();
     idleTail();
+    packetGap();
     packetEquivalence(48000, 2, 3, Encoding::U8, 1);
     packetEquivalence(48000, 6, 0x3f, Encoding::S24, 3);
     packetEquivalence(48000, 2, 3, Encoding::S32, 4);
