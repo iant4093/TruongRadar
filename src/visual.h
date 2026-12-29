@@ -14,7 +14,11 @@ public:
     Visual& operator=(const Visual&) = delete;
 
     void show(HWND owner, RECT screenBounds, bool companion, const Options& opts);
-    void update(const Frame&, const Options&);
+    // coverage follows the active profile: left/right, speaker map, activity only.
+    void update(const Frame&, const Options&, int coverage = 0);
+    // End capture and show a brief loss message only on an existing overlay.
+    // hide() cancels that message too, including during app shutdown.
+    void captureLost();
     void hide();
     bool visible() const;
     HWND handle() const;

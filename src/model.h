@@ -24,5 +24,6 @@ struct Options {
     bool contrast = true;
     bool reduced = false;
     int emphasis = 0;
+    bool indicator = false;
 };
 }

@@ -141,10 +141,13 @@ public:
             SetTimer(hwnd,Timer,suspended?180:live?std::max(8,1000/config.rate):33,nullptr);
         }
     }
-    void stop() {
+    void stop(bool lost=false) {
+        // On the next manual start, re-resolve the executable instead of using a stale session.
+        if (live && p().application) { pid=0; selectedCreation=0; }
         live=playing=previewOut=suspended=overlayVisible=companionClosed=false;
         KillTimer(hwnd,Timer);
-        overlay.hide(); companion.hide(); capture.stop(); envelope={}; frame={};
+        if (lost) overlay.captureLost(); else overlay.hide();
+        companion.hide(); capture.stop(); envelope={}; frame={};
         demoPause=0; lastStatus.clear();
         tray(NIM_MODIFY);
     }
@@ -181,8 +184,13 @@ public:
         if (live||previewOut) { stop(); return; }
         if (displays.empty()) {note=L"No display available."; return;}
         if (!demoOnly && p().application && !pid) {
-            showMain();
-            if (!selectSource()) return;
+            if (auto current=matchApp(p().identity)) {
+                pid=current->pid;
+                selectedCreation=current->created;
+            } else {
+                showMain();
+                if (!selectSource()) return;
+            }
         }
         note.clear(); envelope={}; frame={};
         if (demoOnly) {
@@ -219,7 +227,7 @@ public:
             if (!suspended) {
                 frame=envelope.update(capture.frame(),p(),GetTickCount64());
                 if (frame.failed) {
-                    auto reason=frame.status; stop(); pid=0; note=reason; layout(); return;
+                    auto reason=frame.status; stop(true); pid=0; note=reason; layout(); return;
                 }
             }
         }
@@ -227,7 +235,7 @@ public:
             auto f=sample();
             if (previewOut) f.status=L"Visual demo";
             const auto v=opts();
-            overlay.update(f,v); companion.update(f,v);
+            overlay.update(f,v,p().coverage); companion.update(f,v);
         }
         if (lastStatus!=status() || old.channels!=frame.channels || old.mask!=frame.mask) {
             lastStatus=status();
@@ -235,7 +243,7 @@ public:
             if (live && page<2 && elements.contains(Demo)) {
                 auto& item=elements.at(Demo);
                 item.value=coverage();
-                SetWindowTextW(GetDlgItem(hwnd,Demo),item.value.c_str());
+                SetWindowTextW(GetDlgItem(hwnd,Demo),(L"Preview, "+item.value).c_str());
                 InvalidateRect(GetDlgItem(hwnd,Demo),nullptr,FALSE);
             }
             if (visible) {
@@ -265,7 +273,7 @@ public:
     void saveProfile();
     void cancelEdit() {
         editing=0;
-        if (input) DestroyWindow(input);
+        if (input) { clearDescription(input); DestroyWindow(input); }
         input=nullptr;
     }
 };
@@ -323,8 +331,9 @@ void Controller::layout() {
         label(Trail,343,L"Persistence",to_wstring(pr.trail)+L" ms");
         label(Emphasis,391,L"Emphasis",sides[v.emphasis]);
         label(Placement,439,L"Position",to_wstring(v.x)+L", "+to_wstring(v.y));
-        label(Contrast,487,L"Outline",v.contrast?L"On":L"Off");
         const int half=(end-mid-10)/2;
+        button(Contrast,box(mid,487,half,42),v.contrast?L"Outline on":L"Outline off");
+        button(ControlStatus,box(mid+half+10,487,half,42),v.indicator?L"Status always":L"Status on change");
         button(ResetStyle,box(mid,btm-42,half,42),L"Reset style");
         button(BackToRadar,box(mid+half+10,btm-42,half,42),L"Done",Role::Primary);
     } else if (page==2) {
@@ -376,7 +385,20 @@ void Controller::layout() {
         button(Releases,box(left+w+10,btm-44,w,44),L"View releases");
         button(Exit,box(left+2*w+20,btm-44,w,44),L"Quit TruongRadar",Role::Danger);
     }
-    for (const auto& [id,e] : previous) if (!elements.contains(id)) DestroyWindow(GetDlgItem(hwnd,id));
+    for (const auto& [id,e] : previous) if (!elements.contains(id)) {
+        HWND old=GetDlgItem(hwnd,id);
+        clearDescription(old);
+        DestroyWindow(old);
+    }
+    describe(ProfileName,L"Enter a unique profile name, up to forty characters.");
+    describe(Action,live?L"Stop capture and clear the displays.":L"Start visualizing the selected playback source. The headset audio stays unchanged.");
+    describe(SourcePick,p().application?L"App-only capture includes the selected app and its child processes.":
+        L"All applications playing on this output can trigger the radar, including chat.");
+    describe(Coverage,L"Only a multichannel output can show separate directions in front or behind. Stereo shows left and right.");
+    describe(Check,L"Opens an optional speaker test. No sound plays until you choose Play test sounds.");
+    describe(ControlStatus,L"Switch between constant overlay status and a brief message on connection changes.");
+    describe(DemoOut,live?L"Choose audio source and coverage.":L"Try a silent overlay or separate window. The preview does not use audio.");
+    describe(GuideBack,L"For surround, choose an output with separate channels. Check the route using the opt-in tests and compare a familiar scene. Use left and right for stereo.");
     if (focus>0 && !elements.contains(focus) && !editing && GetForegroundWindow()==hwnd)
         SetFocus(GetDlgItem(hwnd,Radar+page));
     SetWindowTextW(hwnd,(L"TruongRadar  ·  "+status()).c_str());
@@ -449,10 +471,10 @@ void Controller::paint(HDC dc) {
             row(0,L"Source",source());
             row(1,L"Display",destinations[p().destination]); row(2,L"Appearance",styles[p().view.style]);
             row(3,L"Response",modes[p().mode]); row(4,L"Direction",coverages[p().coverage]);
-            text(dc,L"Changes save locally. Confirm the app again after switching profiles or restarting.",box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
+            text(dc,L"Start radar reuses your saved app when one session matches. Otherwise, choose it again.",box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
         } else text(dc,L"Use a unique name up to 40 characters long.",box(left,272,content,34),pal.dim);
     } else {
-        text(dc,L"TruongRadar  ·  0.1.0",box(left,445,content,34),pal.ink,18,600);
+        text(dc,L"TruongRadar  ·  0.2.0",box(left,445,content,34),pal.ink,18,600);
         text(dc,L"Audio stays in memory. No recordings or telemetry. Closing to the tray keeps an active radar running. Check each game's rules before use. Updates are manual through GitHub Releases.",
              box(left,486,content,85),pal.dim,14,400,DT_LEFT,true);
     }
@@ -476,8 +498,9 @@ bool Controller::selectSource() {
         if (i>=int(choices.size())) return false;
         pid=choices[i].pid; selectedCreation=choices[i].created;
         p().application=true; p().device.clear(); p().sourceName=choices[i].name;
+        p().identity=choices[i].identity;
     } else {
-        pid=0; p().application=false;
+        pid=0; p().application=false; p().identity.clear();
         p().device=i==firstOutput?L"":outputs[i-firstOutput-1].id;
         p().sourceName=i==firstOutput?L"":outputs[i-firstOutput-1].name;
     }
@@ -579,12 +602,18 @@ void Controller::command(int id) {
         int next=menu(id,swatchNames,colorIndex(v.color)); if(next>=0) v.color=swatches[next]; break;
     }
     case Contrast: v.contrast=!v.contrast; break;
+    case ControlStatus: v.indicator=!v.indicator; break;
     case Reduced: v.reduced=!v.reduced; break;
     case ResetStyle: v={}; p().trail=180; break;
     case Emphasis: choice(v.emphasis,sides); break;
     case Coverage: {
         const auto sel=menu(id,coverages,p().coverage);
         if (sel>=0) {
+            if (sel==1 && p().application) {
+                MessageBoxW(hwnd,L"App-only capture gives left and right. To check for additional directions, choose an All apps output first. This will include every app on that output.",
+                    L"Choose a surround output",MB_OK);
+                break;
+            }
             if (sel==1 && MessageBoxW(hwnd,
                 L"Speaker map shows the channels Windows provides. Some mixers create surround from stereo. Use the channel check and a known game scene before relying on rear cues.\n\nUse speaker map when channels are available?",
                 L"Speaker map",MB_OKCANCEL|MB_DEFBUTTON2)!=IDOK) break;
@@ -637,6 +666,8 @@ LRESULT Controller::handle(UINT msg,WPARAM w,LPARAM l) {
     switch (msg) {
     case WM_CREATE: {
         dpi=GetDpiForWindow(hwnd);
+        CoCreateInstance(CLSID_AccPropServices,nullptr,CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(accessibility.GetAddressOf()));
         colors(config.theme);
         BOOL dark=TRUE;
         DwmSetWindowAttribute(hwnd,DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof dark);
@@ -727,6 +758,8 @@ LRESULT Controller::handle(UINT msg,WPARAM w,LPARAM l) {
     case WM_ENDSESSION: if (w) DestroyWindow(hwnd); return 0;
     case WM_DESTROY:
         exiting=true;
+        for (auto& [id,element]:elements) clearDescription(GetDlgItem(hwnd,id));
+        clearDescription(input);
         persist(); stop();
         if (registered) UnregisterHotKey(hwnd,1);
         tray(NIM_DELETE);

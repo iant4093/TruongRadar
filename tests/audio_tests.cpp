@@ -139,6 +139,42 @@ ULONGLONG created(HANDLE process) {
     return (static_cast<ULONGLONG>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
 }
 
+void appMatching() {
+    const App original{41, L"Game.exe", 101, L"C:\\Games\\Trò chơi\\Game.exe"};
+    const App other{42, L"Game.exe", 102, L"D:\\Games\\Trò chơi\\Game.exe"};
+    const App restarted{43, L"New display name", 103, L"c:\\Games\\Trò chơi\\GAME.exe"};
+    const App legacy{44, L"Game.exe", 104};
+    const App duplicate{45, L"Game.exe", 105, original.identity};
+    const App incomplete{46, L"Game.exe", 0, original.identity};
+    const std::vector<App> choices{other, restarted, legacy};
+    const auto match = matchApp(original.identity, choices);
+    check(match && match->pid == restarted.pid && match->created == restarted.created,
+          "manual reselect uses fresh PID and creation time");
+    check(matchApp(L"c:/Games/Trò chơi/Game.exe", choices).has_value(), "Windows path normalization");
+    check(!matchApp(original.identity, {other, legacy}), "same executable name at another location");
+    check(!matchApp(original.name, choices) && !matchApp(legacy.identity, choices), "legacy profile");
+    check(!matchApp(original.identity, {}), "no audio sessions");
+    check(!matchApp(original.identity, {duplicate, original}), "ambiguous executable");
+    check(!matchApp(original.identity, {duplicate, restarted}), "case-insensitive ambiguity");
+    check(!matchApp(original.identity, {incomplete}), "missing process creation time");
+    check(!matchApp(original.identity + L'\0' + L"other", choices), "embedded NUL");
+}
+
+void appSnapshot(const std::vector<App>& choices) {
+    for (const auto& app : choices) {
+        check(app.pid && app.created && !app.identity.empty(), "picker identity");
+        check(app.name.find_first_of(L"\\/") == std::wstring::npos, "display name omits path");
+        const auto count = std::count_if(choices.begin(), choices.end(), [&](const App& other) {
+            return CompareStringOrdinal(app.identity.c_str(), -1, other.identity.c_str(), -1, TRUE)
+                == CSTR_EQUAL;
+        });
+        const auto match = matchApp(app.identity, choices);
+        check(match.has_value() == (count == 1), "live snapshot ambiguity");
+        if (match) check(match->pid == app.pid && match->created == app.created, "live match identity");
+    }
+    std::printf("Checked %zu app audio sessions.\n", choices.size());
+}
+
 void invalidSource() {
     Capture capture;
     capture.setMode(1);
@@ -186,9 +222,8 @@ void processExit() {
 // It generates no playback and never stores audio or prints device/app names.
 void smoke() {
     const auto endpoints = devices();
-    const auto choices = apps();
-    std::printf("Playback devices: %zu, app sessions: %zu\n", endpoints.size(), choices.size());
-    for (const auto& app : choices) check(app.pid && app.created, "picker identity");
+    appSnapshot(apps());
+    std::printf("Playback devices: %zu\n", endpoints.size());
     Capture capture;
     const auto expected = created(GetCurrentProcess());
     capture.start({}, GetCurrentProcessId(), expected);
@@ -239,8 +274,10 @@ int wmain(int argc, wchar_t** argv) {
         for (DWORD mask : {3u, 0x3fu, 0x60fu, 0x63fu}) routeCheck(rate, mask);
     }
     dynamics();
+    appMatching();
     invalidSource();
-    std::puts("Audio format, direction, dynamics and capture scope checks passed.");
+    std::puts("Audio format, direction, dynamics, app identity and capture scope checks passed.");
+    if (argc == 2 && std::wstring(argv[1]) == L"--app-list") appSnapshot(apps());
     if (argc == 2 && std::wstring(argv[1]) == L"--live") smoke();
     return 0;
 }

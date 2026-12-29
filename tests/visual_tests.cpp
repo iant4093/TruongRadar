@@ -131,6 +131,113 @@ void pixelTests() {
     check(bitmap.data[0] == 0x123456, "inset preview leaves parent untouched");
 }
 
+// Inspect this test thread's own status window, never any game window.
+HWND noticeWindow() {
+    HWND result{};
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND h, LPARAM p) -> BOOL {
+        wchar_t title[128]{};
+        GetWindowTextW(h, title, ARRAYSIZE(title));
+        if (IsWindowVisible(h) && std::wstring_view(title).starts_with(L"TruongRadar  ·  Status  ·  ")) {
+            *reinterpret_cast<HWND*>(p) = h;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&result));
+    return result;
+}
+bool noticeContains(const wchar_t* text) {
+    wchar_t title[128]{};
+    HWND h = noticeWindow();
+    return h && GetWindowTextW(h, title, ARRAYSIZE(title)) && std::wcsstr(title, text);
+}
+void pumpFor(DWORD milliseconds) {
+    const ULONGLONG end = GetTickCount64() + milliseconds;
+    for (;;) {
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        const auto now = GetTickCount64();
+        if (now >= end) break;
+        MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(end - now), QS_ALLINPUT,
+                                    MWMO_INPUTAVAILABLE);
+    }
+}
+void statusTests(HWND owner, RECT area) {
+    Visual overlay;
+    Options opts;
+    Frame next;
+    next.running = true;
+    next.channels = 2;
+    next.mask = 3;
+    next.status = L"Live";
+    opts.reduced = true;
+    overlay.captureLost();
+    check(!noticeWindow(), "loss without a visible overlay cannot create a notice");
+    overlay.show(owner, area, false, opts);
+    overlay.update(next, opts);
+    check(noticeContains(L"Left and right"), "announce initial coverage");
+    HWND badge = noticeWindow();
+    const LONG_PTR flags = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    check((GetWindowLongPtrW(badge, GWL_EXSTYLE) & flags) == flags, "status never activates");
+    check(SendMessageW(badge, WM_NCHITTEST, 0, 0) == HTTRANSPARENT, "status ignores input");
+    check(SendMessageW(badge, WM_MOUSEACTIVATE, 0, 0) == MA_NOACTIVATE, "status click-through");
+    // A silent source sends no new frames at all. The notice still times out.
+    pumpFor(2100);
+    check(!noticeWindow(), "silent notice timed out");
+    next.status = L"Waiting for sound";
+    overlay.update(next, opts);
+    next.status = L"Live";
+    overlay.update(next, opts);
+    check(!noticeWindow(), "quiet and live transitions cannot generate notices");
+    opts.indicator = true;
+    overlay.update(next, opts);
+    check(noticeContains(L"LIVE"), "enable marker on stable source");
+    next.status = L"Waiting for sound";
+    overlay.update(next, opts);
+    check(noticeContains(L"QUIET"), "distinguish quiet from disconnected");
+    opts.indicator = false;
+    overlay.update(next, opts);
+    check(!noticeWindow(), "disable marker on stable source");
+    next.channels = 8;
+    next.mask = 0x63f;
+    overlay.update(next, opts, 1);
+    check(noticeContains(L"Speaker map") && noticeContains(L"8 channels"), "speaker map opt-in");
+    overlay.update(next, opts, 0);
+    check(noticeContains(L"Left and right"), "multichannel left and right mode");
+    overlay.update(next, opts, 2);
+    check(noticeContains(L"Activity only"), "activity-only selection");
+    next.mask = 0;
+    overlay.update(next, opts, 1);
+    check(noticeContains(L"Activity only"), "unrecognized mask never claims mapped coverage");
+    next.running = false;
+    next.status = L"Reconnecting…";
+    overlay.update(next, opts);
+    check(noticeContains(L"Capture lost"), "lost capture notice");
+    next.running = true;
+    next.channels = 2;
+    next.mask = 3;
+    next.status = L"Live";
+    overlay.update(next, opts);
+    check(noticeContains(L"Restored") && noticeContains(L"Left and right"), "restored coverage");
+    next.status = L"Visual demo";
+    overlay.update(next, opts);
+    check(noticeContains(L"DEMO"), "label visual demo regardless of marker preference");
+    pumpFor(2100);
+    check(noticeContains(L"DEMO"), "demo label remains after transient timeout");
+    next.status = L"Live";
+    overlay.update(next, opts);
+    opts.indicator = true;
+    overlay.captureLost();
+    check(!overlay.handle() && noticeContains(L"Capture lost"), "only terminal notice survives");
+    pumpFor(2100);
+    check(!noticeWindow() && !IsWindow(badge), "terminal message releases its window");
+    overlay.show(owner, area, false, opts);
+    next.failed = true;
+    overlay.update(next, opts);
+    check(!overlay.visible() && noticeContains(L"Capture lost"), "failed input clears directions");
+    overlay.hide();
+    check(!noticeWindow(), "shutdown cancels transient immediately");
+}
+
 void windowTests() {
     HWND owner = CreateWindowExW(0, L"STATIC", L"Test owner", 0, 0, 0, 1, 1, HWND_MESSAGE,
                                  nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -139,6 +246,7 @@ void windowTests() {
     Options opts;
     const LONG left = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 40;
     const RECT virtualBounds{left, 0, left + 1920, 1080};
+    statusTests(owner, virtualBounds);
     Frame frame;
     frame.running = true;
     frame.channels = 8;
@@ -200,6 +308,6 @@ int wmain() {
     windowTests();
     std::filesystem::remove(testDir / L"companion.bin");
     std::filesystem::remove(testDir);
-    std::puts("PASS  all layouts, 9 positions, stereo, pause, input transparency and window lifecycle");
+    std::puts("PASS  all layouts, 9 positions, stereo, pause, input transparency, status and window lifecycle");
     return 0;
 }

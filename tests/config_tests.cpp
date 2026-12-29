@@ -16,12 +16,14 @@ int wmain() {
     original.active = 1;
     auto& p = original.profile();
     p.view.style = 2; p.device = L"Test output"; p.application = false;
-    p.name = L"Chơi 🎧"; p.coverage = 1; p.view.y = -50;
+    p.name = L"Chơi 🎧"; p.coverage = 1; p.view.y = -50; p.view.indicator=true;
+    original.profiles[0].identity=L"Test app";
     assert(save(original));
     const auto copy = load();
     assert(copy.active == 1 && copy.theme == 8 && copy.profiles.size() == 2);
     assert(copy.profiles[1].name == p.name && copy.profiles[1].view.y == -50);
     assert(copy.profiles[1].coverage == 1 && !copy.profiles[1].application);
+    assert(copy.profiles[0].identity==L"Test app" && copy.profiles[1].view.indicator);
     const auto file = fs::path(dataFolder()) / L"settings.json";
     std::ofstream(file) << "{bad";
     assert(load().active == 0 && load().profile().application);

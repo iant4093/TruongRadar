@@ -1,4 +1,5 @@
 #include "visual.h"
+#include "signal.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -461,13 +462,98 @@ struct Layer {
         const RECT target{0, 0, size.cx, size.cy};
         if (!drawDC(dc, target, box, frame, o, View::Overlay,
                     static_cast<float>(region.left), static_cast<float>(region.top))) return false;
-        POINT dest{screen.left + region.left, screen.top + region.top};
+        return submit({screen.left + region.left, screen.top + region.top});
+    }
+    bool submit(POINT dest) {
         POINT source{};
         BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
         if (!UpdateLayeredWindow(hwnd, nullptr, &dest, &size, dc, &source, 0, &blend, ULW_ALPHA))
             return false;
         if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         return true;
+    }
+};
+
+// This separate, small surface stays fixed while the directional layers move.
+// The only transitions are a direct label change or dismissal. No pulses,
+// animated fades, arrows, or reliance on color to communicate state.
+struct Notice {
+    enum class State { Idle, Live, Lost, Demo };
+    static constexpr UINT_PTR timer = 1;
+    static constexpr UINT duration = 1800;
+    Layer layer;
+    State state = State::Idle;
+    int mode = -1;
+    DWORD speakerMask{};
+    bool quiet{}, indicator{};
+    ULONGLONG deadline{};
+    std::wstring message;
+
+    void cancel() {
+        if (layer.hwnd) KillTimer(layer.hwnd, timer);
+        deadline = 0;
+        message.clear();
+    }
+    void reset() {
+        cancel();
+        layer.reset();
+        state = State::Idle;
+        mode = -1;
+        speakerMask = 0;
+        quiet = indicator = false;
+    }
+    const wchar_t* marker() const {
+        if (state == State::Demo) return L"DEMO";
+        if (!indicator) return L"";
+        if (state == State::Lost) return L"LOST";
+        if (state == State::Live) return quiet ? L"QUIET" : L"LIVE";
+        return L"WAIT";
+    }
+    bool draw(const RECT& screen, const std::wstring& label) {
+        const LONG width = screen.right - screen.left, height = screen.bottom - screen.top;
+        const auto dpi = GetDpiForWindow(layer.hwnd);
+        const float scale = dpi / 96.f;
+        const LONG margin = std::min<LONG>({MulDiv(52, dpi, 96), width / 10, height / 10});
+        const LONG available = std::max(1L, width - 2 * margin);
+        const LONG h = std::min(height - 2 * margin, static_cast<LONG>(MulDiv(29, dpi, 96)));
+        auto& gfx = graphics();
+        auto* format = gfx.format(13.f * scale);
+        if (!format) return false;
+        ComPtr<IDWriteTextLayout> text;
+        if (FAILED(gfx.text->CreateTextLayout(label.c_str(), static_cast<UINT32>(label.size()), format,
+            static_cast<float>(available), static_cast<float>(h), &text))) return false;
+        text->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(text->GetMetrics(&metrics))) return false;
+        const LONG w = std::min(available, static_cast<LONG>(
+            std::ceil(std::max(72.f * scale, metrics.width + 26.f * scale))));
+        text->SetMaxWidth(static_cast<float>(w));
+        if (!layer.resize({w, h})) return false;
+        auto* target = gfx.bind(layer.dc, RECT{0, 0, w, h});
+        Canvas cv(target);
+        if (!cv.brush) return false;
+        HIGHCONTRASTW hc{sizeof(HIGHCONTRASTW), 0, nullptr};
+        const bool high = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) &&
+            (hc.dwFlags & HCF_HIGHCONTRASTON);
+        const auto foreground = high ? tint(GetSysColor(COLOR_WINDOWTEXT)) :
+            state == State::Lost || state == State::Demo ? ink(0xffcf86) : ink(0xf4f7fa);
+        const float r = 7.f * scale;
+        const auto badge = D2D1::RoundedRect(D2D1::RectF(scale, scale, w - scale, h - scale), r, r);
+        target->BeginDraw();
+        target->SetTransform(D2D1::Matrix3x2F::Identity());
+        target->Clear(ink(0, 0));
+        cv.brush->SetColor(high ? tint(GetSysColor(COLOR_WINDOW)) : ink(0x101214, .94f));
+        target->FillRoundedRectangle(badge, cv.brush.Get());
+        cv.brush->SetColor(high ? foreground : ink(0x899795, .70f));
+        target->DrawRoundedRectangle(badge, cv.brush.Get(), scale);
+        cv.brush->SetColor(foreground);
+        target->DrawTextLayout({0, 0}, text.Get(), cv.brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (FAILED(target->EndDraw())) {
+            gfx.dc.Reset();
+            return false;
+        }
+        SetWindowTextW(layer.hwnd, (L"TruongRadar  \u00b7  Status  \u00b7  " + label).c_str());
+        return layer.submit({screen.left + margin, screen.top + margin});
     }
 };
 bool sameOptions(const Options& a, const Options& b) {
@@ -480,6 +566,8 @@ bool sameOptions(const Options& a, const Options& b) {
 struct Visual::Impl {
     HWND owner{}, window{};
     std::array<Layer, 5> surfaces{};
+    Notice notice;
+    int coverage{};
     ComPtr<ID2D1HwndRenderTarget> target;
     RECT screen{}, normal{};
     UINT savedDpi{};
@@ -495,6 +583,15 @@ struct Visual::Impl {
         }
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
         if (!self->companion) {
+            if (msg == WM_TIMER && wp == Notice::timer && hwnd == self->notice.layer.hwnd) {
+                // A queued timer from an earlier label must not dismiss its successor.
+                if (self->notice.deadline && GetTickCount64() + 16 >= self->notice.deadline) {
+                    self->notice.cancel();
+                    if (self->window) self->refreshNotice();
+                    else self->notice.reset();
+                }
+                return 0;
+            }
             if (msg == WM_NCHITTEST) return HTTRANSPARENT;
             if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
             if (msg == WM_CLOSE) return 0;
@@ -585,6 +682,68 @@ struct Visual::Impl {
             1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), this);
     }
 
+    void refreshNotice() {
+        const std::wstring text = notice.message.empty() ? notice.marker() : notice.message;
+        if (text.empty()) {
+            if (notice.layer.hwnd) ShowWindow(notice.layer.hwnd, SW_HIDE);
+            return;
+        }
+        auto& handle = notice.layer.hwnd;
+        if (!handle) handle = create();
+        if (!handle || !notice.draw(screen, text)) {
+            notice.layer.reset();
+            notice.cancel();
+            return;
+        }
+        if (!notice.message.empty()) {
+            notice.deadline = GetTickCount64() + Notice::duration;
+            if (!SetTimer(handle, Notice::timer, Notice::duration, nullptr)) {
+                notice.cancel();
+                refreshNotice();
+            }
+        }
+    }
+
+    void updateNotice(const Frame& next, bool indicator) {
+        using State = Notice::State;
+        const bool demo = next.status == L"Visual demo" || next.status == L"Silent preview";
+        const bool dropped = next.failed || (!next.running && next.status != L"Paused" &&
+            (notice.state == State::Live || notice.state == State::Lost ||
+             next.status.starts_with(L"Reconnecting")));
+        const auto state = dropped ? State::Lost : demo ? State::Demo :
+            next.running ? State::Live : State::Idle;
+        const bool quiet = state == State::Live && next.status == L"Waiting for sound";
+        // Use the same channel validation and explicit coverage selection as
+        // the analyzer. Equal stereo samples are never a mode change.
+        const int mode = state != State::Live ? -1 : coverage == 2 || !mappable(next) ? 2 :
+            coverage == 1 && next.channels > 2 ? 1 : 0;
+        const DWORD map = mode == 1 ? next.mask : 0;
+        const bool transition = state != notice.state || mode != notice.mode || map != notice.speakerMask;
+        const bool markerChanged = indicator != notice.indicator || (indicator && quiet != notice.quiet);
+        const bool restored = state == State::Live && notice.state == State::Lost;
+        notice.state = state;
+        notice.mode = mode;
+        notice.speakerMask = map;
+        notice.indicator = indicator;
+        notice.quiet = quiet;
+        if (!transition) {
+            // Silence and resumed activity may update a persistent marker,
+            // but neither starts a notice nor prolongs a running timer.
+            if (markerChanged && notice.message.empty()) refreshNotice();
+            return;
+        }
+        notice.cancel();
+        if (state == State::Lost) notice.message = L"Capture lost";
+        if (state == State::Live) {
+            notice.message = restored ? L"Restored  \u00b7  " : L"Radar  \u00b7  ";
+            if (mode == 0) notice.message += L"Left and right";
+            if (mode == 1) notice.message += L"Speaker map  \u00b7  " +
+                std::to_wstring(next.channels) + L" channels";
+            if (mode == 2) notice.message += L"Activity only";
+        }
+        refreshNotice();
+    }
+
     void drawOverlay(bool force) {
         const LONG w = screen.right - screen.left, h = screen.bottom - screen.top;
         const auto box = layout(static_cast<float>(w), static_cast<float>(h), View::Overlay,
@@ -633,6 +792,7 @@ struct Visual::Impl {
     }
 
     void close() {
+        notice.reset();
         if (companion && window) {
             remember(normal, savedDpi);
             target.Reset();
@@ -642,6 +802,7 @@ struct Visual::Impl {
         owner = window = nullptr;
         normal = screen = {};
         savedDpi = 0;
+        coverage = 0;
         frame = {};
         retry = false;
     }
@@ -653,6 +814,24 @@ HWND Visual::handle() const { return impl_->window; }
 bool Visual::visible() const { return handle() && IsWindowVisible(handle()); }
 void Visual::hide() { impl_->close(); }
 
+void Visual::captureLost() {
+    auto& v = *impl_;
+    if (v.companion || !visible()) {
+        hide();
+        return;
+    }
+    // Leave just the existing overlay's one-shot notice. No source, cue
+    // windows, controller timer, or indicator survives a terminal failure.
+    for (auto& s : v.surfaces) s.reset();
+    v.window = nullptr;
+    v.frame = {};
+    v.notice.cancel();
+    v.notice.indicator = false;
+    v.notice.state = Notice::State::Lost;
+    v.notice.message = L"Capture lost";
+    v.refreshNotice();
+}
+
 void Visual::show(HWND owner, RECT screenBounds, bool companion, const Options& opts) {
     auto& v = *impl_;
     if (IsRectEmpty(&screenBounds)) {
@@ -662,7 +841,7 @@ void Visual::show(HWND owner, RECT screenBounds, bool companion, const Options& 
     if (v.window && v.companion == companion && EqualRect(&v.screen, &screenBounds)) {
         v.owner = owner;
         if (!IsWindowVisible(v.window)) ShowWindow(v.window, SW_SHOWNOACTIVATE);
-        update(v.frame, opts);
+        update(v.frame, opts, v.coverage);
         return;
     }
     hide();
@@ -689,18 +868,26 @@ void Visual::show(HWND owner, RECT screenBounds, bool companion, const Options& 
     }
 }
 
-void Visual::update(const Frame& frame, const Options& opts) {
+void Visual::update(const Frame& frame, const Options& opts, int coverage) {
     auto& v = *impl_;
     if (!v.window) return;
+    v.coverage = coverage;
+    if (!v.companion) {
+        if (frame.failed) {
+            captureLost();
+            return;
+        }
+        v.updateNotice(frame, opts.indicator);
+    }
     const bool redraw = v.retry || !sameOptions(opts, v.opts);
     const bool same = frame.running == v.frame.running && frame.channels == v.frame.channels &&
         (!frame.running || (frame.level == v.frame.level && frame.accent == v.frame.accent));
-    if (!redraw && same && (!v.companion || v.frame.status == frame.status)) return;
+    if (!redraw && same && v.frame.status == frame.status && v.frame.mask == frame.mask) return;
     v.frame = frame;
     v.opts = opts;
     if (v.companion) {
         if (!IsIconic(v.window)) InvalidateRect(v.window, nullptr, FALSE);
-    } else {
+    } else if (!same || redraw) {
         v.drawOverlay(redraw);
     }
 }

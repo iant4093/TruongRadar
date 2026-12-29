@@ -4,7 +4,7 @@
 
 namespace radar {
 struct Profile {
-    std::wstring name = L"Default", device, sourceName, monitor, companionMonitor;
+    std::wstring name = L"Default", device, sourceName, monitor, companionMonitor, identity;
     Options view;
     int mode = 0, gain = 100, trail = 180, destination = 0, coverage = 0;
     bool application = true;

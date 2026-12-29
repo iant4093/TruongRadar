@@ -66,6 +66,19 @@ ULONGLONG creationTime(HANDLE process) {
     return (static_cast<ULONGLONG>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
 }
 
+// Keep the full Win32 path returned by QueryFullProcessImageNameW. Normalize
+// separators and drive spelling without resolving links or opening any file.
+std::wstring normalizeIdentity(std::wstring path) {
+    if (path.empty() || path.size() >= 32768 || path.find(L'\0') != std::wstring::npos) return {};
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    if (path.size() >= 4 && path[1] == L':' && path[2] == L'\\') {
+        if (path[0] >= L'a' && path[0] <= L'z') path[0] -= L'a' - L'A';
+        if (path[0] < L'A' || path[0] > L'Z') return {};
+    } else if (!path.starts_with(L"\\\\")) return {};
+    if (path.back() == L'\\') return {};
+    return path;
+}
+
 struct Format {
     unsigned channels{}, rate{}, stride{};
     DWORD mask{};
@@ -228,12 +241,35 @@ std::vector<App> apps() {
             wchar_t path[32768]{};
             DWORD size = static_cast<DWORD>(std::size(path));
             if (!creation || !QueryFullProcessImageNameW(process.get(), 0, path, &size)) continue;
-            const wchar_t* file = wcsrchr(path, L'\\');
+            auto identity = normalizeIdentity(std::wstring(path, size));
+            if (identity.empty()) continue;
+            auto name = identity.substr(identity.find_last_of(L'\\') + 1);
             seen.insert(pid);
-            list.insert({pid, file ? file + 1 : path, creation});
+            list.insert({pid, std::move(name), creation, std::move(identity)});
         }
     });
     return {list.begin(), list.end()};
+}
+
+std::optional<App> matchApp(const std::wstring& identity, const std::vector<App>& available) {
+    const auto path = normalizeIdentity(identity);
+    if (path.empty()) return std::nullopt;
+    const App* match = nullptr;
+    for (const auto& app : available) {
+        // Windows path comparison is ordinal, independent of the user's locale.
+        const auto candidate = normalizeIdentity(app.identity);
+        if (candidate.empty() ||
+            CompareStringOrdinal(path.c_str(), -1, candidate.c_str(), -1, TRUE) != CSTR_EQUAL) continue;
+        if (match || !app.pid || !app.created) return std::nullopt;
+        match = &app;
+    }
+    if (!match) return std::nullopt;
+    return *match;
+}
+
+std::optional<App> matchApp(const std::wstring& identity) {
+    if (identity.empty()) return std::nullopt;
+    return matchApp(identity, apps());
 }
 
 struct Capture::State {

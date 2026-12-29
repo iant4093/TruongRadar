@@ -2,16 +2,25 @@
 
 #include "model.h"
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace radar {
 
 struct Device { std::wstring id, name; };
-struct App { DWORD pid; std::wstring name; const ULONGLONG created; };
+struct App {
+    DWORD pid;
+    std::wstring name;
+    const ULONGLONG created;
+    std::wstring identity{}; // Full executable path for local matching only.
+};
 
 std::vector<Device> devices();
 std::vector<App> apps();
+// A missing or ambiguous executable path requires another manual selection.
+std::optional<App> matchApp(const std::wstring& identity);
+std::optional<App> matchApp(const std::wstring& identity, const std::vector<App>& available);
 
 class Capture {
 public:

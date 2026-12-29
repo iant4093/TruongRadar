@@ -29,6 +29,7 @@ static JsonObject writeProfile(const Profile& p) {
     j.SetNamedValue(L"name", JsonValue::CreateStringValue(p.name));
     j.SetNamedValue(L"device", JsonValue::CreateStringValue(p.device));
     j.SetNamedValue(L"source", JsonValue::CreateStringValue(p.sourceName));
+    j.SetNamedValue(L"identity", JsonValue::CreateStringValue(p.identity));
     j.SetNamedValue(L"monitor", JsonValue::CreateStringValue(p.monitor));
     j.SetNamedValue(L"companion", JsonValue::CreateStringValue(p.companionMonitor));
     number(L"mode", p.mode); number(L"gain", p.gain); number(L"trail", p.trail);
@@ -38,6 +39,7 @@ static JsonObject writeProfile(const Profile& p) {
     number(L"color", v.color); number(L"emphasis", v.emphasis);
     j.SetNamedValue(L"appOnly", JsonValue::CreateBooleanValue(p.application));
     j.SetNamedValue(L"contrast", JsonValue::CreateBooleanValue(v.contrast));
+    j.SetNamedValue(L"indicator", JsonValue::CreateBooleanValue(v.indicator));
     j.SetNamedValue(L"reduced", JsonValue::CreateBooleanValue(v.reduced));
     return j;
 }
@@ -90,6 +92,7 @@ Config load() {
             p.name = o.GetNamedString(L"name", L"Default");
             p.device = o.GetNamedString(L"device", L"");
             p.sourceName = o.GetNamedString(L"source", L"");
+            p.identity = o.GetNamedString(L"identity", L"");
             p.monitor = o.GetNamedString(L"monitor", L"");
             p.companionMonitor = o.GetNamedString(L"companion", L"");
             p.application = o.GetNamedBoolean(L"appOnly", true);
@@ -106,6 +109,7 @@ Config load() {
             v.color = number(o, L"color", RGB(102,232,206), 0, 0xffffff);
             v.emphasis = number(o, L"emphasis", 0, 0, 2);
             v.contrast = o.GetNamedBoolean(L"contrast", true);
+            v.indicator = o.GetNamedBoolean(L"indicator", false);
             v.reduced = o.GetNamedBoolean(L"reduced", false);
             c.profiles.push_back(p);
         }

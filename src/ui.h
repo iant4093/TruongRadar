@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <initguid.h>
+#include <oleacc.h>
+#include <wrl/client.h>
 #include <map>
 #include <memory>
 #include <shellapi.h>
@@ -11,6 +14,7 @@
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "oleacc.lib")
 
 namespace radar {
 using std::wstring;
@@ -106,6 +110,17 @@ public:
     int screenW=1024,screenH=655;
     std::map<int, Element> elements;
     std::map<std::pair<int,int>,HFONT> fonts;
+    Microsoft::WRL::ComPtr<IAccPropServices> accessibility;
+    void describe(int id, const wstring& description) {
+        if (!accessibility) return;
+        HWND child=GetDlgItem(hwnd,id);
+        if (child) accessibility->SetHwndPropStr(child, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
+            PROPID_ACC_DESCRIPTION, description.c_str());
+    }
+    void clearDescription(HWND child) {
+        if (accessibility && child)
+            accessibility->ClearHwndProps(child,static_cast<DWORD>(OBJID_CLIENT),CHILDID_SELF,&PROPID_ACC_DESCRIPTION,1);
+    }
     int hover=0;
     HBRUSH editBrush{};
     int px(int n) const { return MulDiv(n,dpi,96); }
@@ -205,6 +220,8 @@ public:
     }
     void button(int id, RECT r, wstring name, Role role=Role::Button, wstring value={}, wstring glyph={}) {
         wstring access=name+(value.empty()?L"":(name.empty()?L"":L", ")+value);
+        if (id==ProfilePick && name.empty()) access=L"Profile, "+value;
+        if (id==Demo && name.empty()) access=L"Preview, "+value;
         HWND b=GetDlgItem(hwnd,id);
         if (!b) {
             b=CreateWindowExW(0,L"BUTTON",access.c_str(),WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,

@@ -6,11 +6,12 @@
 
 See when game audio gets louder on your left or right.
 
-[![Download Windows installer](https://img.shields.io/badge/Windows_installer-0A84FF?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.1.0/TruongRadar-Windows-Setup.exe)
-[![Download Windows ZIP](https://img.shields.io/badge/Windows_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.1.0/TruongRadar-Windows-x64.zip)
+[![Download Windows installer](https://img.shields.io/badge/Windows_installer-0A84FF?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.0/TruongRadar-Windows-Setup.exe)
+[![Download x64 ZIP](https://img.shields.io/badge/x64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.0/TruongRadar-Windows-x64.zip)
+[![Download ARM64 ZIP](https://img.shields.io/badge/ARM64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.2.0/TruongRadar-Windows-arm64.zip)
 
 [![CI](https://github.com/iant4093/TruongRadar/actions/workflows/ci.yml/badge.svg)](https://github.com/iant4093/TruongRadar/actions/workflows/ci.yml)
-![Windows x64 preview](https://img.shields.io/badge/Windows_x64-v0.1.0_preview-555555)
+![Windows preview](https://img.shields.io/badge/Windows_x64_%26_ARM64-v0.2.0_preview-555555)
 
 </div>
 
@@ -39,13 +40,13 @@ TruongRadar is a free, open-source Windows app for Deaf and hard-of-hearing play
 - Choose one app and its child processes, or all audio on a playback device.
 - Highlight new sounds, soften steady backgrounds or follow continuous levels.
 - Adjust cue size, color, outline and persistence. Give either side extra emphasis.
-- Save profiles for different games and pause from the system tray or a shortcut.
+- Save profiles for different games and pause from the system tray or a shortcut. On Start, a saved app reconnects if exactly one running audio session matches its path.
 
 ## Install
 
-Use **Windows 11 x64** for per-app capture. On Windows 10 22H2 x64, choose an **All apps** output. [Microsoft’s per-app audio API](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) requires build 20348 or later.
+Use **Windows 11 x64 or ARM64** for per-app capture. On Windows 10 22H2 x64, choose an **All apps** output. [Microsoft’s per-app audio API](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) requires build 20348 or later.
 
-Run the installer for your Windows account, or extract the ZIP and open `TruongRadar.exe`. This preview has no Windows publisher signature. Compare your download with `SHA256SUMS` on the [release page](https://github.com/iant4093/TruongRadar/releases/tag/v0.1.0). Updates are manual.
+On x64, run the installer for your Windows account. On either architecture, extract the matching ZIP and open `TruongRadar.exe`. This preview has no Windows publisher signature. Compare your download with `SHA256SUMS` on the [release page](https://github.com/iant4093/TruongRadar/releases/tag/v0.2.0). GitHub build attestations are included. Updates are manual.
 
 ## Try it by sight
 
@@ -57,6 +58,8 @@ Run the installer for your Windows account, or extract the ZIP and open `TruongR
 
 **Optional surround check.** On **Audio source**, select an **All apps** output and **Check output channels**. Pause other audio and set a comfortable volume. Only **Play test sounds** starts the tones. Read the results on screen or stop at any time. A passing check describes the Windows output. The game must also send separate channels for **Speaker map** to show useful front and rear cues.
 
+**Capture status.** A short overlay message shows connection changes. In **Appearance**, choose **Status always** to keep a visible indicator during quiet scenes.
+
 ## Troubleshooting
 
 | What you see | What to try |
@@ -67,7 +70,7 @@ Run the installer for your Windows account, or extract the ZIP and open `TruongR
 
 ## Privacy and game rules
 
-Audio stays in memory. TruongRadar never accesses your microphone, saves audio or sends telemetry. Preferences and profiles live in `%LOCALAPPDATA%\TruongRadar`.
+Audio stays in memory. TruongRadar never accesses your microphone, saves audio or sends telemetry. Saved app profiles include the local path to the selected executable. Preferences and profiles live in `%LOCALAPPDATA%\TruongRadar`.
 
 TruongRadar uses Windows playback audio and desktop windows. It does not inject code into games or read game memory. **Check each publisher’s rules before playing.** Compatibility and permission vary, including when you use a second screen.
 
@@ -89,6 +92,6 @@ pwsh -File ./installer/package.ps1
 pwsh -File ./tests/install.ps1
 ```
 
-Packaging verifies a pinned Inno Setup download and writes the installer, ZIP and checksums to `dist/`. The installer test uses an isolated folder to check startup, repair and removal.
+On an ARM64 PC, add `-Arch arm64` to each command and use the Visual Studio ARM64 tools. Packaging writes the portable ZIP and checksums to `dist/`. The x64 build also verifies a pinned Inno Setup download and builds an installer. The installer test uses an isolated folder to check startup, repair and removal.
 
 TruongRadar is licensed under the [MIT License](LICENSE).

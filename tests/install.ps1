@@ -1,13 +1,18 @@
 #Requires -Version 7.2
-# Run after installer/package.ps1. Both packages are exercised outside the
-# real install and profile directories, including a second install for repair.
+# Run after installer/package.ps1. Both architectures test the extracted ZIP.
+# x64 also performs an isolated install, repair and uninstall.
+[CmdletBinding()]
+param([ValidateSet('x64','arm64')][string]$Arch = 'x64')
+
 $ErrorActionPreference = 'Stop'
+$Arch = $Arch.ToLowerInvariant()
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'dist'
 $setup = Join-Path $dist 'TruongRadar-Windows-Setup.exe'
-$zip = Join-Path $dist 'TruongRadar-Windows-x64.zip'
+$zip = Join-Path $dist "TruongRadar-Windows-$Arch.zip"
+$packages = if ($Arch -eq 'x64') { @($setup, $zip) } else { @($zip) }
 $sums = Get-Content -LiteralPath (Join-Path $dist 'SHA256SUMS')
-foreach ($package in $setup, $zip) {
+foreach ($package in $packages) {
     $digest = (Get-FileHash -LiteralPath $package).Hash.ToLowerInvariant()
     if ($sums -cnotcontains "$digest  $(Split-Path $package -Leaf)") {
         throw "Missing or invalid checksum for $package"
@@ -49,6 +54,10 @@ try {
     $env:TRUONGRADAR_TEST_DIR = (New-Item -ItemType Directory -Path (Join-Path $sandbox 'data')).FullName
     Expand-Archive -LiteralPath $zip -DestinationPath $portable
     Test-Payload $portable
+    if ($Arch -eq 'arm64') {
+        Write-Host 'Verified ARM64 checksum, ZIP contents and startup.'
+        return
+    }
     try {
         Invoke-SetupProcess $setup $options
         Test-Payload $install
