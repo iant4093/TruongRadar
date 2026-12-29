@@ -17,7 +17,7 @@ BEGIN
       VALUE "LegalCopyright", "Copyright (c) 2026 Ian Truong"
       VALUE "OriginalFilename", "TruongRadar.exe"
       VALUE "ProductName", "TruongRadar"
-      VALUE "ProductVersion", "0.3.0-rc.2"
+      VALUE "ProductVersion", "0.3.0-rc.3"
     END
   END
   BLOCK "VarFileInfo"
