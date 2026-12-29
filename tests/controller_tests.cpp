@@ -111,10 +111,17 @@ static void exercise(Controller& c) {
     assert(!c.guide);
     click(Profiles);
     click(NewProfile);
+    // A shortcut from the game must leave an unfinished edit in the
+    // background, even when the saved game cannot be resolved.
+    SetFocus(nullptr);
+    SendMessageW(h,WM_HOTKEY,1,0);
+    assert(!c.live && !IsWindowVisible(h) && c.input && GetFocus()!=c.input);
+    assert(c.trayTip().find(c.note)!=std::wstring::npos && !c.note.empty());
     follows(ProfileName,CancelEdit); follows(CancelEdit,ProfileSave);
     SetWindowTextW(c.input, L"  Test  ");
     click(ProfileSave);
     assert(!c.input && c.config.profiles.size()==2 && c.p().name==L"Test");
+    assert(c.trayTip().find(L"Choose a game or app")!=std::wstring::npos);
     click(RenameProfile);
     SetWindowTextW(c.input, L"Default");
     click(ProfileSave);

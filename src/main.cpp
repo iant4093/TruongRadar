@@ -143,13 +143,16 @@ public:
         registered=!!RegisterHotKey(hwnd,1,modifiers[i]|MOD_NOREPEAT,keys[i]);
         if (!registered) note=L"Shortcut in use. Choose another in Settings.";
     }
+    wstring trayTip() const {
+        return L"TruongRadar · "+status()+L"\n"+(!live&&!previewOut&&!note.empty()?note:source());
+    }
     void tray(UINT op) {
         if (smoke) return;
         NOTIFYICONDATAW ni{sizeof(NOTIFYICONDATAW)};
         ni.hWnd=hwnd; ni.uID=1;
         ni.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
         ni.uCallbackMessage=TrayMessage; ni.hIcon=icon;
-        const auto tip=L"TruongRadar · "+status()+L"\n"+(!live&&!previewOut&&!note.empty()?note:source());
+        const auto tip=trayTip();
         wcsncpy_s(ni.szTip,tip.c_str(),_TRUNCATE);
         const bool ok=!!Shell_NotifyIconW(op,&ni);
         if (op==NIM_ADD) trayAdded=ok;
@@ -796,7 +799,11 @@ void Controller::command(int id, bool shortcut) {
     }
     if (previewOut && !playing) tick();
     timer(); persist(); layout();
-    if (editing && input) SetFocus(input);
+    // stop() updates the tray before a replacement profile or source is
+    // committed. Refresh the paused tooltip with the final selection.
+    if (!live && !previewOut && (id==SourcePick || id==ProfilePick || id==ProfileSave ||
+            id==Reset || id==RemoveProfile)) tray(NIM_MODIFY);
+    if (!shortcut && editing && input && GetForegroundWindow()==hwnd) SetFocus(input);
 }
 
 LRESULT Controller::handle(UINT msg,WPARAM w,LPARAM l) {
