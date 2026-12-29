@@ -84,10 +84,16 @@ struct Workload {
     const RECT panel{0,0,420,392};
     int offset{};
     const RECT area;
-    Workload(int count,int hz,int style,int dest,int mode,bool showPreview,RECT bounds)
+    Workload(int count,int hz,int style,int dest,int mode,bool showPreview,RECT bounds,bool large)
         :channels(count), samples(sampleRate/hz),mask(count==1?4:count==2?3:count==6?0x60f:0x63f),pcm(input(count)),
          analyzer(sampleRate,channels,mask),area(bounds) {
         p.mode=mode; p.coverage=1; p.destination=dest; p.view.style=style;
+        if (large) {
+            p.view.radius=300;
+            p.view.thickness=30;
+            p.view.emphasis=1;
+            p.view.indicator=true;
+        }
         if (dest!=1) {
             overlay.show(nullptr,area,false,p.view);
             require(overlay.visible());
@@ -131,8 +137,8 @@ struct Workload {
         pump();
     }
 };
-void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,bool preview,RECT area) {
-    Workload work(channels,hz,style,dest,mode,preview,area);
+void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,bool preview,RECT area,bool large) {
+    Workload work(channels,hz,style,dest,mode,preview,area,large);
     int frame=0;
     auto draw=[&]{work.submit(++frame*1000ull/hz);};
     for (int i=0;i<45;++i) draw();
@@ -164,10 +170,10 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
     const double active=paced?elapsed:count*1000./hz;
     // Unpaced replay reports CPU per frame projected to the target rate.
     // Paced runs use the measured wall interval, including waits.
-    std::printf("%s,%d,%d,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%d\n",
+    std::printf("%s,%d,%d,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%d,%ld,%d,%d\n",
         paced?"paced":"replay",hz,channels,dest,style,mode,preview?1:0,
         cpu*100./(active*cpus),workCycles/1.e6/count,wall[count/2],wall[count*95/100],
-        gap[count*95/100],1000.*count/elapsed,late);
+        gap[count*95/100],1000.*count/elapsed,late,area.bottom-area.top,large?1:0,seconds);
     std::fflush(stdout);
 }
 }
@@ -187,15 +193,16 @@ int wmain(int argc,wchar_t** argv) {
     require(channels==0||channels==1||channels==2||channels==6||channels==8);
     const int height=arg(9,1080);
     require(height>=720 && height<=4320);
+    const bool large=arg(10,0)!=0;
     const LONG left=GetSystemMetrics(SM_XVIRTUALSCREEN)+GetSystemMetrics(SM_CXVIRTUALSCREEN)+512;
     RECT area{left,0,left+height*16/9,height};
     require(!MonitorFromRect(&area,MONITOR_DEFAULTTONULL));
-    std::puts("timing,hz,channels,destination,style,response,preview,cpu_pct,mcycles_per_frame,median_ms,p95_ms,p95_gap_ms,hz_observed,submit_over_budget");
+    std::puts("timing,hz,channels,destination,style,response,preview,cpu_pct,mcycles_per_frame,median_ms,p95_ms,p95_gap_ms,hz_observed,submit_over_budget,height,large,seconds");
     for (int count : {1,2,6,8}) if (!channels||count==channels)
         for (int d : {0,1,2}) if (destination<0||d==destination)
             for (int s : {0,1,2}) if (style<0||s==style)
                 for (int m : {0,1,2}) if (mode<0||m==mode)
-                    run(paced,hz,seconds,s,d,m,count,preview,area);
+                    run(paced,hz,seconds,s,d,m,count,preview,area,large);
     std::filesystem::remove(dir/L"companion.bin");
     std::filesystem::remove(dir);
     RoUninitialize();

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <DirectXPackedVector.h>
 
 namespace radar::audio {
@@ -47,11 +48,83 @@ inline float readSample(const unsigned char* bytes, Encoding type) noexcept {
 struct Cues {
     std::array<float, 9> level{}, accent{};
 
+    bool active() const noexcept {
+        return std::any_of(level.begin(), level.end(), [](float x) { return x > 0; });
+    }
+
     void include(const Cues& other) noexcept {
         for (size_t i = 0; i < level.size(); ++i) {
             level[i] = std::max(level[i], other.level[i]);
             accent[i] = std::max(accent[i], other.accent[i]);
         }
+    }
+};
+
+// One worker-owned buffer and one shared with the UI. A failed try_lock
+// leaves the worker's peaks intact, including their original arrival times.
+struct CueBuffer {
+    static constexpr uint64_t lifetime = 80;
+    Cues current{};
+    uint64_t updated{}, audible{}, discontinuities{};
+
+private:
+    // One entry per distinct millisecond covers the full freshness window
+    // even when several queued packets arrive together after a UI stall.
+    struct Reading { Cues peaks; uint64_t time; };
+    std::array<Reading, lifetime + 1> history{};
+    size_t head{}, size{};
+    Reading& at(size_t i) noexcept { return history[(head + i) % history.size()]; }
+
+    void remember(const Cues& highs, uint64_t time) noexcept {
+        if (size && at(size - 1).time == time) {
+            at(size - 1).peaks.include(highs);
+            return;
+        }
+        if (size == history.size()) {
+            head = (head + 1) % history.size();
+            --size;
+        }
+        at(size++) = {highs, time};
+    }
+
+public:
+    void discontinuity(uint64_t count = 1) noexcept {
+        size = 0;
+        updated = audible = 0;
+        current = {};
+        discontinuities += count;
+    }
+
+    void append(const Cues& latest, const Cues& highs, uint64_t now) noexcept {
+        remember(highs, now);
+        current = latest;
+        updated = now;
+        if (highs.active()) audible = now;
+    }
+
+    bool waiting() const noexcept { return size || discontinuities; }
+
+    void tryPublish(auto& mutex, CueBuffer& shared) {
+        if (!waiting()) return;
+        std::unique_lock guard(mutex, std::try_to_lock);
+        if (!guard) return;
+        if (discontinuities) shared.discontinuity(discontinuities);
+        if (size) {
+            for (size_t i = 0; i < size; ++i) shared.remember(at(i).peaks, at(i).time);
+            shared.current = current;
+            shared.updated = updated;
+            if (audible) shared.audible = audible;
+        }
+        size = 0;
+        audible = discontinuities = 0;
+    }
+
+    Cues take(uint64_t now) noexcept {
+        Cues result = now - updated <= lifetime ? current : Cues{};
+        for (size_t i = 0; i < size; ++i)
+            if (now - at(i).time <= lifetime) result.include(at(i).peaks);
+        size = 0;
+        return result;
     }
 };
 
@@ -83,12 +156,13 @@ inline int sector(unsigned channels, uint32_t mask, unsigned channel) noexcept {
 class Analyzer {
     struct Channel {
         float low{}, belowHigh{};
-        std::array<float, 4> sums{}, previous{};
+        std::array<float, 4> sums{}, previous{}, reported{};
         std::array<float, 3> background{};
     };
     std::array<Channel, 32> history{};
     std::array<int, 32> positions{};
     unsigned channels, hop, count = 0;
+    bool tailRead = false;
     float lowRate, highRate;
 
     void add(Channel& c, float sample) noexcept {
@@ -224,6 +298,7 @@ class Analyzer {
             }
             c.previous = c.sums;
             c.sums = {};
+            c.reported = {};
             const int index = positions[i];
             const float weight = mode == 1 ? 0.12f + 0.88f * rise : 1.f;
             result.level[index] = std::max(result.level[index], strength * weight);
@@ -246,11 +321,36 @@ public:
     void reset() noexcept {
         history = {};
         count = 0;
+        tailRead = false;
+    }
+
+    bool hasTail() const noexcept { return count && !tailRead; }
+
+    // A render endpoint may go idle mid-hop. Measure only the unreported
+    // samples at the usual reference level. Do not advance the actual filters,
+    // background or hop boundary in case the next packet is merely late.
+    bool takeTail(int mode, Cues& tail) noexcept {
+        tail = {};
+        if (!hasTail()) return false;
+        tailRead = true;
+        Analyzer copy = *this;
+        for (unsigned i = 0; i < channels; ++i) {
+            auto& c = history[i];
+            auto& residual = copy.history[i];
+            residual.previous = {};
+            // A second very short packet can still belong to the same hop.
+            // Only additions since its previous idle probe are new samples.
+            for (size_t b = 0; b < c.sums.size(); ++b) residual.sums[b] -= c.reported[b];
+            c.reported = c.sums;
+        }
+        copy.measure(mode, tail);
+        return tail.active();
     }
 
     // Two 8 ms blocks form a sliding 16 ms window. Each input frame is consumed
     // once, so arbitrary WASAPI packet boundaries produce the same result.
     bool push(const float* samples, int mode, Cues& result) noexcept {
+        tailRead = false;
         for (unsigned i = 0; i < channels; ++i) add(history[i], samples[i]);
         if (++count < hop) return false;
         count = 0;
@@ -262,6 +362,7 @@ public:
     // stride is bytes per channel sample, validated by the capture format parser.
     bool consume(const unsigned char* data, unsigned frames, Encoding type, unsigned stride,
                  int mode, Cues& current, Cues& peaks) noexcept {
+        if (frames) tailRead = false;
         bool measured = false;
         while (frames) {
             const unsigned n = std::min(hop - count, frames);

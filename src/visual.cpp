@@ -62,6 +62,9 @@ struct Graphics {
     ComPtr<IDWriteFactory> text;
     ComPtr<IDWriteTextFormat> label;
     float fontSize{};
+    ComPtr<IDWriteTextLayout> panelText;
+    std::wstring panelLabel;
+    float panelFont{}, panelWidth{}, panelHeight{};
     Graphics() {
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())))
             return;
@@ -82,6 +85,20 @@ struct Graphics {
             }
         }
         return label.Get();
+    }
+    // Companion status changes much less often than the audio. Text layouts
+    // are device independent and can survive a render target replacement.
+    IDWriteTextLayout* statusLayout(const std::wstring& value, float size, float w, float h) {
+        if (panelText && value == panelLabel && size == panelFont && w == panelWidth && h == panelHeight)
+            return panelText.Get();
+        panelText.Reset();
+        panelLabel = value;
+        panelFont = size;
+        panelWidth = w;
+        panelHeight = h;
+        if (auto* style = format(size))
+            text->CreateTextLayout(value.c_str(), static_cast<UINT32>(value.size()), style, w, h, &panelText);
+        return panelText.Get();
     }
     ID2D1RenderTarget* bind(HDC hdc, const RECT& bounds) {
         if (!factory) return nullptr;
@@ -232,17 +249,35 @@ void paintArc(Canvas& cv, const Layout& box, float angle, float half, const Cue&
     ComPtr<ID2D1GeometrySink> sink;
     if (FAILED(graphics().factory->CreatePathGeometry(&shape)) ||
         FAILED(shape->Open(&sink))) return;
-    constexpr int segments = 32;
-    std::array<Point, 2 * (segments + 1)> points;
-    for (int j = 0; j <= segments; ++j) {
-        const float x = 2.f * j / segments - 1.f;
+    // Approximate the two tapered curves with shorter chords near the
+    // tips. On either half of the arc, |P''(x)| <= a + b*x^2, so a step h
+    // toward the center has error <= h^2 * (a + b*x^2) / 8.
+    constexpr int limit = 16;
+    const float tolerance = std::min(.20f, .018f * q.width);
+    const float a = (box.radius + q.width * .5f) * half * half;
+    const float b = q.width * (4.92f + 3.28f * half);
+    std::array<float, limit + 1> grid;
+    grid[0] = 1;
+    int n = 0;
+    while (n < limit && grid[n] > 0) {
+        const float x = grid[n];
+        grid[++n] = std::max(0.f, x - std::sqrt(8.f * tolerance / (a + b * x * x)));
+    }
+    // Keep the original 32-segment path for large or wide-angle arcs.
+    if (n == limit) {
+        for (int i = 1; i <= limit; ++i) grid[i] = 1.f - i / float(limit);
+    }
+    std::array<Point, 2 * (2 * limit + 1)> points;
+    const int count = 2 * (2 * n + 1);
+    for (int j = 0; j <= 2 * n; ++j) {
+        const float x = j < n ? -grid[j] : grid[2 * n - j];
         const float delta = q.width * .5f * (1.f - .82f * x * x * x * x);
-        const float a = angle + half * x;
-        points[j] = radial(box.center, a, box.radius + delta);
-        points[points.size() - j - 1] = radial(box.center, a, box.radius - delta);
+        const float bearing = angle + half * x;
+        points[j] = radial(box.center, bearing, box.radius + delta);
+        points[count - j - 1] = radial(box.center, bearing, box.radius - delta);
     }
     sink->BeginFigure(points.front(), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddLines(points.data() + 1, static_cast<UINT32>(points.size() - 1));
+    sink->AddLines(points.data() + 1, static_cast<UINT32>(count - 1));
     sink->EndFigure(D2D1_FIGURE_END_CLOSED);
     if (FAILED(sink->Close())) return;
     auto stroke = [&](Color color, float width) {
@@ -334,8 +369,11 @@ void scene(Canvas& cv, const Layout& box, const Frame& frame, const Options& o, 
         std::wstring label = frame.failed ? L"Capture lost" : frame.status;
         if (!frame.running && label.empty()) label = L"Paused";
         if (frame.running && label.empty()) label = active(frame) ? L"Live" : L"Live   \u00b7   Quiet";
-        if (auto* format = graphics().format(size)) {
-            cv.brush->SetColor(box.highContrast ? tint(GetSysColor(COLOR_WINDOWTEXT)) : ink(0xc2c8ca));
+        auto& gfx = graphics();
+        cv.brush->SetColor(box.highContrast ? tint(GetSysColor(COLOR_WINDOWTEXT)) : ink(0xc2c8ca));
+        if (auto* text = gfx.statusLayout(label, size, rect.right - rect.left, rect.bottom - rect.top)) {
+            cv.target->DrawTextLayout({rect.left, rect.top}, text, cv.brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        } else if (auto* format = gfx.format(size)) {
             cv.target->DrawText(label.c_str(), static_cast<UINT32>(label.size()), format, rect,
                                 cv.brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
@@ -482,17 +520,24 @@ struct OverlayCanvas {
             const int l = std::max(0, int(std::ceil(x0 - dx)));
             const int r = std::min(w, int(std::floor(x1 + dx)) + 1);
             if (l >= r) continue;
-            DWORD* row = pixels + y * w;
+            // Rows along a vertical bar share the same two edges and fill.
+            // Compute their coverage only once, as for a horizontal strip.
+            const int bottom = dy == 0 ? std::min(last, int(std::floor(y1))) : y;
+            auto block = [&](int x, int n, DWORD src) {
+                for (int row = y; row <= bottom; ++row)
+                    span(pixels + row * w + x, n, src);
+            };
             const float full = std::sqrt(std::max(0.f, inner * inner - dy * dy));
             const int begin = std::clamp(int(std::ceil(x0 - full)), l, r);
             const int end = std::clamp(int(std::floor(x1 + full)) + 1, begin, r);
             auto tip = [&](int x) {
                 const float d = std::max(0.f, std::max(x0 - x, x - x1));
-                span(row + x, 1, pack(color, unit(outer - std::sqrt(d * d + dy * dy))));
+                block(x, 1, pack(color, unit(outer - std::sqrt(d * d + dy * dy))));
             };
             for (int x = l; x < begin; ++x) tip(x);
-            span(row + begin, end - begin, pack(color, unit(outer - dy)));
+            block(begin, end - begin, pack(color, unit(outer - dy)));
             for (int x = end; x < r; ++x) tip(x);
+            y = bottom;
         }
     }
 
@@ -503,6 +548,7 @@ struct OverlayCanvas {
         const float cy = c.y - origin.y - .5f;
         const float maxD = radius + outer;
         const float minD = std::max(0.f, radius - outer);
+        const DWORD fill = pack(color);
         const int first = std::max(0, int(std::ceil(cy - maxD)));
         const int last = std::min(h - 1, int(std::floor(cy + maxD)));
         for (int y = first; y <= last; ++y) {
@@ -510,11 +556,20 @@ struct OverlayCanvas {
             const float farX = std::sqrt(std::max(0.f, maxD * maxD - dy * dy));
             const float nearX = std::sqrt(std::max(0.f, minD * minD - dy * dy));
             auto band = [&](int begin, int end) {
-                for (int x = std::max(0, begin); x < std::min(w, end); ++x) {
+                // On each half of a row the distance from the center is
+                // monotonic. Only the two fringes need individual coverage.
+                int l = std::max(0, begin), r = std::min(w, end);
+                DWORD* row = pixels + y * w;
+                const auto fringe = [&](int x) {
                     const float dx = cx - x;
                     const float d = std::abs(std::sqrt(dx * dx + dy * dy) - radius);
-                    span(pixels + y * w + x, 1, pack(color, unit(outer - d)));
-                }
+                    if (outer - d >= 1.f) return false;
+                    span(row + x, 1, pack(color, unit(outer - d)));
+                    return true;
+                };
+                while (l < r && fringe(l)) ++l;
+                while (l < r && fringe(r - 1)) --r;
+                if (l < r) span(row + l, r - l, fill);
             };
             const int mid = int(std::ceil(cx));
             band(int(std::ceil(cx - farX)), std::min(mid, int(std::floor(cx - nearX)) + 1));
@@ -545,9 +600,20 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
     const DWORD glow = cv.pack(q.glow), keyline = cv.pack(q.keyline);
     const DWORD highlight = cv.pack(q.highlight), fill = cv.pack(q.fill);
     const float taper = 3.28f * width / (radius * half);
+    const float maxReach = reach * std::sqrt(1.f + taper * taper);
     for (int y = top; y <= bottom; ++y) {
         const float dy = y - cy;
-        for (int x = l; x <= r; ++x) {
+        // Intersect this scanline with the annulus. Leave a one-pixel
+        // margin and let the squared distance check settle boundary pixels.
+        const float nearX = std::sqrt(std::max(0.f, minD * minD - dy * dy));
+        const float farX = std::sqrt(std::max(0.f, maxD * maxD - dy * dy));
+        const int innerLeft = int(cx - nearX) + 1, innerRight = int(cx + nearX) - 1;
+        const int last = std::min(r, int(cx + farX) + 1);
+        for (int x = std::max(l, int(cx - farX)); x <= last; ++x) {
+            if (x > innerLeft && x < innerRight) {
+                x = innerRight;
+                if (x > last) break;
+            }
             const float dx = x - cx, d2 = dx * dx + dy * dy;
             if (d2 < minD * minD || d2 > maxD * maxD) continue;
             // Fold the pixel about the sector axis. The signed distance to
@@ -564,10 +630,20 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
             } else {
                 // As in the Direct2D path, width varies as 1 - .82 u^4.
                 // Convert radial displacement to normal distance using its slope.
-                const float u = std::atan(along / normal) / half;
+                const float ratio = along / normal;
+                const float radialError = std::abs(std::sqrt(d2) - radius);
+                // atan(t) <= t for t >= 0. A lower bound on the width
+                // identifies pixels strictly inside even the widest glow.
+                const float v = ratio / half;
+                const float v2 = v * v;
+                if (end < -reach && radialError + maxReach + .001f < width * (1.f - .82f * v2 * v2)) {
+                    cv.span(cv.pixels + y * cv.w + x, 1, fill);
+                    continue;
+                }
+                const float u = std::atan(ratio) / half;
                 const float slope = taper * u * u * u;
                 const float delta = width * (1.f - .82f * u * u * u * u);
-                const float side = std::abs(std::sqrt(d2) - radius) - delta;
+                const float side = radialError - delta;
                 d = std::max(end, side / std::sqrt(1.f + slope * slope));
             }
             DWORD* pixel = cv.pixels + y * cv.w + x;

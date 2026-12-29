@@ -298,13 +298,11 @@ struct Capture::State {
     std::atomic<int> mode{};
     std::mutex lock;
     Frame snapshot;
-    audio::Cues pending;
-    ULONGLONG updated{}, audible{}, pendingSince{};
+    audio::CueBuffer shared;
 
     void status(const wchar_t* text, const Format* format = nullptr, bool terminal = false) {
         std::lock_guard guard(lock);
-        pending = {};
-        updated = audible = pendingSince = 0;
+        shared = {};
         const ULONGLONG nextStream = snapshot.streamId + 1;
         snapshot = {};
         snapshot.streamId = nextStream;
@@ -319,39 +317,15 @@ struct Capture::State {
 
     void fail(const wchar_t* text) { status(text, nullptr, true); }
 
-    void publish(const audio::Cues& current, const audio::Cues& peaks) {
-        std::unique_lock guard(lock, std::try_to_lock);
-        if (!guard) return;
-        const ULONGLONG now = GetTickCount64();
-        // Bound peaks even when the UI stalls while audio is still active.
-        if (!pendingSince || now - pendingSince > 80) {
-            pending = {};
-            pendingSince = now;
-        }
-        updated = now;
-        if (std::any_of(peaks.level.begin(), peaks.level.end(), [](float x) { return x > 0; }))
-            audible = now;
-        pending.include(peaks);
-        snapshot.level = current.level;
-        snapshot.accent = current.accent;
-    }
-
     Frame read() {
         std::lock_guard guard(lock);
         Frame result = snapshot;
         const ULONGLONG now = GetTickCount64();
-        if (now - updated > 80) {
-            result.level = {};
-            result.accent = {};
-        } else if (now - pendingSince <= 80) {
-            for (size_t i = 0; i < result.level.size(); ++i) {
-                result.level[i] = std::max(result.level[i], pending.level[i]);
-                result.accent[i] = std::max(result.accent[i], pending.accent[i]);
-            }
-        }
-        pending = {};
-        pendingSince = 0;
-        if (result.running && (!audible || now - audible > 700))
+        const auto cues = shared.take(now);
+        result.level = cues.level;
+        result.accent = cues.accent;
+        result.discontinuities = shared.discontinuities;
+        if (result.running && (!shared.audible || now - shared.audible > 700))
             result.status = L"Waiting for sound";
         else if (result.running && result.channels > 1 && (std::popcount(result.mask) != result.channels
             || (result.mask & ~0x73fu) || (result.channels == 2 && result.mask != 3 && result.mask != 0x600)))
@@ -367,6 +341,23 @@ struct Capture::State {
         if (FAILED(hr)) return hr;
         audio::Analyzer analyzer(format.rate, format.channels, format.mask);
         audio::Cues current;
+        audio::CueBuffer queued;
+        ULONGLONG lastPacket = 0;
+        int preset = 0;
+        constexpr DWORD tailWait = 20, idleWait = 100;
+        const auto idle = [&](bool waited) {
+            const auto age = GetTickCount64() - lastPacket;
+            if (analyzer.hasTail() && (waited || age >= tailWait)) {
+                // A tail is a one-shot peak, never a sustained current value.
+                audio::Cues tail;
+                if (analyzer.takeTail(preset, tail)) queued.append({}, tail, lastPacket);
+            }
+            if (lastPacket && age >= idleWait) {
+                analyzer.reset();
+                lastPacket = 0;
+            }
+            queued.tryPublish(lock, shared);
+        };
         LARGE_INTEGER frequency{};
         QueryPerformanceFrequency(&frequency);
         HANDLE waits[]{cancel.get(), process ? process : change, ready};
@@ -376,15 +367,25 @@ struct Capture::State {
         if (FAILED(hr)) return hr;
         status(L"Live", &format);
         while (SUCCEEDED(hr)) {
-            const DWORD result = WaitForMultipleObjects(3, waits, FALSE, 100);
+            // Retry a contended handoff even if no further packets arrive.
+            // Only shorten the idle probe while there is unfinished work.
+            DWORD wait = idleWait;
+            if (lastPacket) {
+                const auto age = GetTickCount64() - lastPacket;
+                wait = age >= idleWait ? 1 : idleWait - static_cast<DWORD>(age);
+                if (queued.waiting()) wait = std::min(wait, 8UL);
+                else if (analyzer.hasTail()) wait = std::min(wait, tailWait);
+            }
+            const DWORD result = WaitForMultipleObjects(3, waits, FALSE, wait);
             if (result == WAIT_OBJECT_0) break;
             if (result == WAIT_TIMEOUT) {
                 // An idle endpoint can stop sending packets. Probe for device
                 // invalidation too, as unplugging a pinned output can look idle.
                 UINT32 next = 0;
                 hr = capture->GetNextPacketSize(&next);
-                if (FAILED(hr) || !next) {
-                    analyzer.reset();
+                if (FAILED(hr)) break;
+                if (!next) {
+                    idle(wait == tailWait);
                     continue;
                 }
                 // An event can be delayed or missed. Drain queued data now
@@ -403,7 +404,11 @@ struct Capture::State {
                 DWORD flags = 0;
                 UINT64 timestamp = 0;
                 hr = capture->GetBuffer(&data, &frames, &flags, nullptr, &timestamp);
-                if (FAILED(hr) || hr == AUDCLNT_S_BUFFER_EMPTY || frames == 0) break;
+                if (FAILED(hr)) break;
+                if (hr == AUDCLNT_S_BUFFER_EMPTY || frames == 0) {
+                    if (!n) idle(false);
+                    break;
+                }
                 LARGE_INTEGER counter{};
                 QueryPerformanceCounter(&counter);
                 const auto now = static_cast<UINT64>(counter.QuadPart *
@@ -412,20 +417,18 @@ struct Capture::State {
                     && now > timestamp + 1200000;
                 if (stale || (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) {
                     analyzer.reset();
-                    std::lock_guard guard(lock);
-                    ++snapshot.discontinuities;
-                    snapshot.level = snapshot.accent = {};
-                    pending = {};
-                    updated = audible = pendingSince = 0;
+                    queued.discontinuity();
                 }
-                const int preset = mode.load(std::memory_order_relaxed);
+                preset = mode.load(std::memory_order_relaxed);
                 audio::Cues peaks;
                 const bool measured = !stale && analyzer.consume(
                     flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : data,
                     frames, format.type, format.stride, preset, current, peaks);
                 hr = capture->ReleaseBuffer(frames);
                 if (FAILED(hr)) break;
-                if (measured) publish(current, peaks);
+                lastPacket = GetTickCount64();
+                if (measured) queued.append(current, peaks, lastPacket);
+                queued.tryPublish(lock, shared);
             }
         }
         client->Stop();

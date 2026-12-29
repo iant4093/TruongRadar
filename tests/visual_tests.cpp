@@ -343,7 +343,7 @@ void overlayPixels(Image& image, RECT area) {
     GdiFlush();
 }
 
-void overlayPixelTests(HWND owner, LONG left) {
+void overlayPixelTests(HWND owner, LONG left, bool large) {
     const RECT area{left, 0, left + width, height};
     check(!MonitorFromRect(&area, MONITOR_DEFAULTTONULL), "overlay test is offscreen");
     Visual overlay;
@@ -366,6 +366,11 @@ void overlayPixelTests(HWND owner, LONG left) {
     constexpr int dx[]{-1, 0, 1, 1, 1, 0, -1, -1, 0};
     constexpr int dy[]{-1, -1, -1, 0, 1, 1, 1, 0, 0};
     auto sign = [](double d) { return (d > 4) - (d < -4); };
+    if (large) {
+        opts.radius = 300;
+        opts.thickness = 30;
+        opts.emphasis = 1;
+    }
     for (int style : {0, 2, 1}) {
         opts.style = style;
         double cx{}, cy{};
@@ -430,7 +435,7 @@ void windowTests() {
     Options opts;
     const LONG left = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 40;
     const RECT virtualBounds{left, 0, left + 1920, 1080};
-    overlayPixelTests(owner, left);
+    for (bool large : {false, true}) overlayPixelTests(owner, left, large);
     statusTests(owner, virtualBounds);
     Frame frame;
     frame.running = true;

@@ -85,6 +85,109 @@ void packetEquivalence(unsigned rate, unsigned channels, uint32_t mask, Encoding
     }
 }
 
+void stalledReader() {
+    // Force exactly the desired lock outcomes without scheduling races.
+    struct Gate {
+        bool busy = true;
+        bool try_lock() const { return !busy; }
+        void unlock() const {}
+    } gate;
+    CueBuffer worker, shared;
+    Cues left, right;
+    left.level[7] = .7f;
+    left.accent[7] = .9f;
+    right.level[3] = .5f;
+    worker.append({}, left, 100);
+    worker.tryPublish(gate, shared);
+    check(worker.waiting() && !shared.take(100).active(), "busy reader retains worker peak");
+    worker.append(right, right, 110);
+    gate.busy = false;
+    worker.tryPublish(gate, shared);
+    const auto both = shared.take(116);
+    check(!worker.waiting() && both.level[3] == .5f && both.level[7] == .7f && both.accent[7] == .9f,
+          "latest cue and brief contended peak delivered together");
+    check(shared.take(120).level == right.level, "previous peak consumed once");
+
+    gate.busy = true;
+    worker.append({}, left, 130);
+    worker.tryPublish(gate, shared);
+    gate.busy = false;
+    worker.tryPublish(gate, shared); // idle retry, no new audio
+    check(shared.take(155).level == left.level && !shared.take(156).active(), "idle retry once");
+    worker.append(left, left, 200);
+    worker.tryPublish(gate, shared);
+    check(!shared.take(281).active() && shared.audible == 200, "late delivery never refreshes stale audio");
+
+    worker.append(left, left, 300);
+    worker.tryPublish(gate, shared);
+    gate.busy = true;
+    worker.append({}, left, 305);
+    worker.discontinuity();
+    worker.tryPublish(gate, shared);
+    worker.append(right, right, 310);
+    gate.busy = false;
+    worker.tryPublish(gate, shared);
+    check(shared.discontinuities == 1 && shared.take(311).level == right.level,
+          "stream break clears old shared and deferred cues");
+
+    worker.append({}, left, 400);
+    worker.tryPublish(gate, shared);
+    worker.append({}, right, 470);
+    worker.tryPublish(gate, shared);
+    check(shared.take(490).level == right.level && !shared.take(491).active(),
+          "an expired batch must not hide a newer one-shot tail");
+
+    // Fill past capacity while the reader is busy, then drain into a
+    // second full buffer. Both sides arriving at the same tick must survive.
+    for (uint64_t t = 500; t < 700; ++t) shared.append({}, left, t);
+    for (uint64_t t = 700; t <= 900; ++t) worker.append({}, t == 820 ? right : Cues{}, t);
+    worker.append({}, left, 900);
+    worker.tryPublish(gate, shared);
+    check(shared.take(900).level == both.level && !shared.take(901).active(),
+          "ring wrap preserves the inclusive freshness window");
+}
+
+void idleTail() {
+    for (int mode : {0, 1, 2}) {
+        Analyzer a(48000, 2, 3);
+        Cues current, peaks, tail;
+        float samples[480 * 2]{};
+        const auto* packet = reinterpret_cast<const unsigned char*>(samples);
+        for (int i = 384; i < 480; ++i) samples[2 * i + 1] = .5f;
+        check(a.consume(packet, 480, Encoding::F32, 4, mode, current, peaks) && !peaks.active(),
+              "first complete hop excludes the final 96 frames");
+        auto uninterrupted = a;
+        check(a.hasTail() && a.takeTail(mode, tail) && tail.level[3] > .7f && !tail.level[7],
+              "isolated final impulse survives endpoint idle");
+        check(!a.hasTail() && !a.takeTail(mode, tail) && !tail.active(), "idle cannot replay a tail");
+        Cues next, nextPeaks;
+        check(a.consume(nullptr, 288, Encoding::F32, 4, mode, current, peaks) &&
+              uninterrupted.consume(nullptr, 288, Encoding::F32, 4, mode, next, nextPeaks) &&
+              current.level == next.level && current.accent == next.accent && !a.hasTail(),
+              "idle probe leaves subsequent hop timing and filter state untouched");
+
+        a.reset();
+        for (int i = 0; i < 384; ++i) samples[2 * i] = .5f;
+        a.consume(packet, 480, Encoding::F32, 4, mode, current, peaks);
+        check(current.level[7] > 0 && a.takeTail(mode, tail) && !tail.level[7] && tail.level[3] > 0,
+              "a new side in the tail does not prolong the previous side");
+        a.reset();
+        a.consume(packet, 384, Encoding::F32, 4, mode, current, peaks);
+        a.consume(nullptr, 96, Encoding::F32, 4, mode, current, peaks);
+        check(!a.takeTail(mode, tail) && !tail.active(), "silent tail never repeats an earlier hop");
+        a.reset();
+        check(!a.consume(packet, 48, Encoding::F32, 4, mode, current, peaks) && a.takeTail(mode, tail),
+              "packet shorter than a single hop");
+        a.consume(nullptr, 48, Encoding::F32, 4, mode, current, peaks);
+        check(!a.takeTail(mode, tail), "short silent extension of the same hop cannot replay a peak");
+        a.consume(packet + 384 * 2 * sizeof(float), 48, Encoding::F32, 4, mode, current, peaks);
+        check(a.takeTail(mode, tail) && !tail.level[7] && tail.level[3] > 0,
+              "another short packet in the same hop can add a new side");
+        a.reset();
+        check(!a.takeTail(mode, tail), "discontinuity removes any tail");
+    }
+}
+
 void layout(unsigned rate, uint32_t mask, std::initializer_list<int> expected) {
     const unsigned count = static_cast<unsigned>(expected.size());
     unsigned channel = 0;
@@ -330,6 +433,8 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     sampleFormats();
+    stalledReader();
+    idleTail();
     packetEquivalence(48000, 2, 3, Encoding::U8, 1);
     packetEquivalence(48000, 6, 0x3f, Encoding::S24, 3);
     packetEquivalence(48000, 2, 3, Encoding::S32, 4);
@@ -369,7 +474,7 @@ int wmain(int argc, wchar_t** argv) {
     dynamics();
     appMatching();
     invalidSource();
-    std::puts("Audio format, packet equivalence, direction, dynamics, app identity and capture scope checks passed.");
+    std::puts("Audio format, packet equivalence, idle tails, handoff, direction, dynamics and capture scope checks passed.");
     if (argc == 2 && std::wstring(argv[1]) == L"--app-list") appSnapshot(apps());
     if (argc == 2 && std::wstring(argv[1]) == L"--live") smoke();
     return 0;
