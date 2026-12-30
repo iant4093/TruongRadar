@@ -210,6 +210,7 @@ class Analyzer {
     std::array<std::array<BandReference,4>,32> backgroundPower{};
     std::array<float,8> rejectedSpeaker{};
     std::array<int, 32> positions{};
+    uint32_t speakerMask;
     unsigned channels, hop, sampleRate, count = 0;
     uint64_t expectedStart = 0;
     SideHistory sideHistory;
@@ -426,7 +427,11 @@ class Analyzer {
             // quieter copy to the neighbor. Left and right can also create
             // a phantom center on either end of the room. Preserve isolated
             // pairs across the room, even when their spectra are similar.
-            const bool neighbors=(active&((active<<1)|(active>>7))) || active==0x50 || active==0x05;
+            // In rear 5.1 there is no side speaker between front and back.
+            // A same-side pan spans two display sectors but just one pair
+            // of neighboring speakers. In 7.1 these are independent pairs.
+            const bool neighbors=(active&((active<<1)|(active>>7))) || active==0x50 || active==0x05 ||
+                (active==0x14 && !(speakerMask&0x400)) || (active==0x41 && !(speakerMask&0x200));
             // Keep closely matched speakers (within 3 dB for a pair or
             // 2 dB for wider spreads). A quieter source can also qualify
             // by leading by at least 3 dB in a meaningful band. A marginal
@@ -490,7 +495,7 @@ class Analyzer {
 
 public:
     Analyzer(unsigned rate, unsigned channelCount, uint32_t mask) noexcept
-        : channels(std::min(channelCount, 32u)), hop(std::max(1u, (rate + 62) / 125)),
+        : speakerMask(mask), channels(std::min(channelCount, 32u)), hop(std::max(1u, (rate + 62) / 125)),
           sampleRate(std::max(1u, rate)) {
         const float radians = 6.2831853f / static_cast<float>(sampleRate);
         lowRate = 1.f - std::exp(-180.f * radians);

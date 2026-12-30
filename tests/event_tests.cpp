@@ -335,6 +335,16 @@ void routing() {
         data[5]=.04f*tone(t,1000);
     });
     check(directions(rear)==1u<<6, "a weak rear pan copy does not create a second bearing");
+    for (unsigned side : {0u,1u}) {
+        const auto pan=[=](unsigned t,float* data) {
+            data[side]=.04f*tone(t,1000);
+            data[4+side]=.3f*tone(t,1000);
+        };
+        const unsigned back=1u<<positions[4+side], front=1u<<positions[side];
+        Scene six(6,0x3f,1), eight(8,0x63f,1);
+        check(directions(six.draw(hop,pan))==back, "rear 5.1 has no intervening side speaker");
+        check(directions(eight.draw(hop,pan))==(front|back), "7.1 preserves separated same-side events");
+    }
     for (float followUp : {.02f,.3f}) {
         Scene center(6,0x3f,1);
         center.profile.trail=0;
