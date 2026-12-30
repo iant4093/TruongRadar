@@ -1,4 +1,5 @@
 #include "visual.h"
+#include "blend.h"
 #include "check.h"
 #include "signal.h"
 
@@ -19,6 +20,28 @@ void check(bool value, const char* description) {
     if (!value) {
         std::fprintf(stderr, "FAIL: %s (Win32 error %lu)\n", description, GetLastError());
         std::exit(1);
+    }
+}
+
+void blendTests() {
+    // Include every possible opacity and destination byte, as well as
+    // different start alignments and tails shorter than a SIMD register.
+    for (DWORD a = 0; a <= 255; ++a) {
+        const DWORD src = (a << 24) | ((a / 3) << 16) | (a << 8) | (a / 2);
+        for (int offset = 1; offset <= 4; ++offset) {
+            std::array<DWORD, 268> pixels{};
+            for (DWORD i = 0; i < pixels.size(); ++i)
+                pixels[i] = ((i & 255) << 24) | ((i * 3 & 255) << 16) | ((i * 5 & 255) << 8) | (i * 7 & 255);
+            auto expected = pixels;
+            const int count = 255 + offset;
+            for (int i = offset; i < offset + count; ++i) {
+                expected[i] = src;
+                for (int b = 0; b < 32; b += 8)
+                    expected[i] += ((((pixels[i] >> b) & 255) * (255 - a) + 127) / 255) << b;
+            }
+            blendSpan(pixels.data() + offset, count, src);
+            check(pixels == expected, "premultiplied blend matches rounded reference without overruns");
+        }
     }
 }
 
@@ -657,6 +680,35 @@ void panelPixelTests(Visual& panel, bool caption) {
         SendMessageW(window, WM_SYSCOLORCHANGE, 0, 0);
         check(pixels() == quiet, "rebuilt guides and caption match at the same palette");
     }
+    // Compare a reused DIB with a forced complete rebuild, including old
+    // directions, the inner ring, overlapping outlines and caption pixels.
+    for (int style : {0, 2}) {
+        opts.style = style;
+        opts.thickness = 30;
+        opts.emphasis = 3;
+        frame.events = true;
+        frame.channels = 8;
+        frame.mask = 0x63f;
+        frame.status = L"Live";
+        frame.level.fill(.93f);
+        frame.accent.fill(.8f);
+        const auto dense = pixels();
+        check(pixels() == dense, "repeated panel paints leave caption and cue alpha unchanged");
+        frame.level = {};
+        frame.level[0] = .72f;
+        frame.level[4] = .41f;
+        const auto sparse = pixels();
+        check(sparse != dense, "panel removes old sectors when activity changes");
+        SendMessageW(window, WM_SYSCOLORCHANGE, 0, 0);
+        check(pixels() == sparse, "partial cue restoration matches a full panel redraw");
+        frame.status = L"Waiting for sound";
+        const auto waiting = pixels();
+        frame.level = {};
+        const auto clear = pixels();
+        check(clear != waiting, "last event clears after a caption change");
+        SendMessageW(window, WM_SYSCOLORCHANGE, 0, 0);
+        check(pixels() == clear, "idle caption and guides survive a partial redraw");
+    }
 }
 
 // Optional snapshots use the same isolated, premultiplied overlay pixels as
@@ -810,6 +862,7 @@ int wmain() {
     const auto testDir = std::filesystem::temp_directory_path() /
         (L"TruongRadar-visual-" + std::to_wstring(GetCurrentProcessId()));
     check(SetEnvironmentVariableW(L"TRUONGRADAR_TEST_DIR", testDir.c_str()) != 0, "test settings");
+    blendTests();
     pixelTests();
     channelToPixelTests();
     windowTests();

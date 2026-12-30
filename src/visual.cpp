@@ -1,4 +1,5 @@
 #include "visual.h"
+#include "blend.h"
 #include "signal.h"
 
 #include <d2d1.h>
@@ -560,20 +561,7 @@ struct OverlayCanvas {
                (DWORD(c.g * a + .5f) << 8) | DWORD(c.b * a + .5f);
     }
     static void span(DWORD* dst, int n, DWORD src) {
-        if (n <= 0 || !src) return;
-        const DWORD inv = 255 - (src >> 24);
-        if (!inv) { std::fill_n(dst, n, src); return; }
-        // Porter-Duff source-over. Scale two lanes together, rounding the
-        // product to the nearest byte in each lane before adding the source.
-        constexpr DWORD mask = 0x00ff00ff;
-        const auto scale = [inv](DWORD v) {
-            const DWORD m = (v & mask) * inv + 0x00800080;
-            return ((m + ((m >> 8) & mask)) >> 8) & mask;
-        };
-        for (int i = 0; i < n; ++i) {
-            const DWORD d = dst[i];
-            dst[i] = src + scale(d) + (scale(d >> 8) << 8);
-        }
+        blendSpan(dst, n, src);
     }
 
     void line(Point a, Point b, Color color, float width, bool) const {
@@ -936,6 +924,8 @@ struct Visual::Impl {
     std::wstring caption;
     static constexpr size_t panelPixelLimit=1048576;
     bool softwarePanel{}, fallbackTarget{};
+    RECT cueBounds{};
+    bool panelPresented{};
     unsigned slowDraws{};
     RECT screen{}, normal{};
     UINT savedDpi{};
@@ -1073,6 +1063,8 @@ struct Visual::Impl {
         panel.release();
         glyphs.clear();
         caption.clear();
+        cueBounds={};
+        panelPresented=false;
         softwarePanel=false;
         slowDraws=0;
     }
@@ -1090,6 +1082,7 @@ struct Visual::Impl {
             GdiFlush();
             caption.clear();
             glyphs.clear();
+            cueBounds={};
         }
         if (view==View::Companion) {
             const auto label=panelLabel(frame);
@@ -1101,12 +1094,37 @@ struct Visual::Impl {
                     if (panel.bits[i]>>24) glyphs.push_back({i,panel.bits[i]});
                 }
                 caption=label;
+                cueBounds={}; // drawing the caption used the entire working DIB
             }
         }
-        std::copy_n(guides.bits,count,panel.bits);
+        // Keep a complete image for exposure and WM_PRINTCLIENT. Every old
+        // and new arc, highlight, inner ring and arrow fits this fixed box.
+        const bool full=IsRectEmpty(&cueBounds);
+        if (full) {
+            std::copy_n(guides.bits,count,panel.bits);
+            if (opts.style!=1) {
+                const float reach=box.radius+box.weight+7.f*std::max(1.f,box.scale);
+                const RECT bounds{
+                    LONG(std::floor(box.center.x-reach)),LONG(std::floor(box.center.y-reach)),
+                    LONG(std::ceil(box.center.x+reach)),LONG(std::ceil(box.center.y+reach))};
+                IntersectRect(&cueBounds,&r,&bounds);
+            }
+        } else {
+            for (LONG y=cueBounds.top; y<cueBounds.bottom; ++y) {
+                const LONG offset=y*size.cx+cueBounds.left;
+                std::copy_n(guides.bits+offset,cueBounds.right-cueBounds.left,panel.bits+offset);
+            }
+        }
         OverlayCanvas cv{panel.bits,static_cast<int>(size.cx),static_cast<int>(size.cy),{}};
         paintCues(cv,box,frame,opts);
-        for (const auto pixel:glyphs) cv.span(panel.bits+pixel.index,1,pixel.value);
+        // Only composite glyphs at pixels restored above, otherwise the
+        // antialiased edges of a static caption would darken or brighten.
+        for (const auto pixel:glyphs) {
+            const LONG i=static_cast<LONG>(pixel.index);
+            if (full || (i>=cueBounds.top*size.cx && i<cueBounds.bottom*size.cx &&
+                i%size.cx>=cueBounds.left && i%size.cx<cueBounds.right))
+                cv.span(panel.bits+i,1,pixel.value);
+        }
         const bool copied=BitBlt(dc,0,0,size.cx,size.cy,panel.dc,0,0,SRCCOPY)!=FALSE;
         GdiFlush(); // finish queued reads before the next CPU write to this DIB
         return copied;
@@ -1135,6 +1153,9 @@ struct Visual::Impl {
         const auto box = layout(static_cast<float>(r.right), static_cast<float>(r.bottom),
                                 view, static_cast<float>(GetDpiForWindow(hwnd)), opts);
         if (printing) {
+            // Printing can change the cached caption without changing any
+            // window pixels. Only a normal paint enables partial invalidation.
+            panelPresented=false;
             if (!paintSoftwarePanel(dc,r,box,view)) {
                 discardBackdrop();
                 drawDC(dc,r,box,frame,opts,view);
@@ -1170,6 +1191,7 @@ struct Visual::Impl {
 #endif
             if (paintSoftwarePanel(dc,r,box,view)) {
                 panelDeferred=false;
+                panelPresented=true;
                 return;
             }
             // Keep the previous Direct2D fallback for very large panels or
@@ -1510,7 +1532,13 @@ void Visual::update(const Frame& frame, const Options& opts, int coverage) {
         }
 #endif
         v.panelDeferred = false;
-        if (!IsIconic(v.window)) InvalidateRect(v.window, nullptr, FALSE);
+        if (!IsIconic(v.window)) {
+            // BeginPaint clips the final BitBlt to the invalid region, which
+            // also includes any unrelated area exposed by Windows.
+            const bool partial=v.softwarePanel && v.panelPresented && !IsRectEmpty(&v.cueBounds) &&
+                (!v.companion || v.caption==panelLabel(frame));
+            InvalidateRect(v.window,partial?&v.cueBounds:nullptr,FALSE);
+        }
     } else if ((!same && changed) || redraw) {
         v.drawOverlay(redraw, changed);
     }
