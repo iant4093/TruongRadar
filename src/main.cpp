@@ -423,13 +423,23 @@ public:
                 }
             }
         }
-        if (live||previewOut) {
-            auto f=sample();
-            if (previewOut) f.status=L"Visual demo";
+        const bool showPanel=visible && page<2 && previewPanel.handle();
+        if (live || previewOut || showPanel) {
             const auto v=opts();
-            overlay.update(f,v,p().coverage); companion.update(f,v);
+            // Use one instant for every view, even if painting the overlay
+            // crosses a demo transition. Live audio already has its frame.
+            if (live) {
+                overlay.update(frame,v,p().coverage); companion.update(frame,v);
+                if (showPanel) previewPanel.update(frame,v);
+            } else {
+                auto f=sample();
+                if (showPanel) previewPanel.update(f,v);
+                if (previewOut) {
+                    f.status=L"Visual demo";
+                    overlay.update(f,v,p().coverage); companion.update(f,v);
+                }
+            }
         }
-        if (visible && page<2 && previewPanel.handle()) previewPanel.update(sample(),opts());
         if (lastStatus!=status() || old.channels!=frame.channels || old.mask!=frame.mask) {
             lastStatus=status();
             tray(NIM_MODIFY);

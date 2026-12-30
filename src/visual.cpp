@@ -581,6 +581,7 @@ struct ArcMap {
         }
         if (radius>500 || radius<3.f*margin) return nullptr;
         const int slot=static_cast<int>(std::round(angle*(4.f/pi)))+1;
+        if (static_cast<unsigned>(slot)>=sectors.size()) return nullptr;
         auto& s=sectors[slot];
         if (s.attempted) return s.pixels ? &s : nullptr;
         s.attempted=true;
@@ -590,17 +591,23 @@ struct ArcMap {
         s.step=maxAngle/buckets;
         // Walk only the part of each scanline inside the annulus. Build
         // on first use of each speaker. Keep memory bounded per surface.
-        const int top=std::max(0,int(std::floor(cy-outer)));
-        const int last=std::min(h-1,int(std::ceil(cy+outer)));
+        // Bound the first draw by the maximum chord plus stroke padding.
+        // Each new speaker only scans its own part of the ring.
+        const float reach=pad+2.f*radius*std::sin(maxAngle*.5f)+1.f;
+        const float apexX=cx+nx*radius, apexY=cy+ny*radius;
+        const int left=std::max(0,int(std::floor(apexX-reach)));
+        const int top=std::max(0,int(std::floor(apexY-reach)));
+        const int last=std::min(h-1,int(std::ceil(apexY+reach)));
+        const int endX=std::min(w-1,int(std::ceil(apexX+reach)));
         const float limit=std::tan(maxAngle);
         const auto walk=[&](auto visit) {
             for (int j=top;j<=last;++j) {
                 const float dy=j-cy;
                 const float farX=std::sqrt(std::max(0.f,outer*outer-dy*dy));
                 const float nearX=std::sqrt(std::max(0.f,inner*inner-dy*dy));
-                const int right=std::min(w-1,int(std::ceil(cx+farX)));
+                const int right=std::min(endX,int(std::ceil(cx+farX)));
                 const int gap=int(std::ceil(cx-nearX)), resume=int(std::floor(cx+nearX));
-                for (int i=std::max(0,int(std::floor(cx-farX)));i<=right;++i) {
+                for (int i=std::max(left,int(std::floor(cx-farX)));i<=right;++i) {
                     if (i>gap && i<resume) { i=resume; if (i>right) break; }
                     const float dx=i-cx, d2=dx*dx+dy*dy;
                     const float along=std::abs(dx*ny-dy*nx), normal=dx*nx+dy*ny;
@@ -1265,6 +1272,16 @@ struct Visual::Impl {
     bool menuOpen{}, moving{};
     Options opts;
     Frame frame;
+    Layout cachedBox{};
+
+    // Size, DPI, color theme and style are stable across audio updates.
+    // Windows notifies the view of each change independently of the audio.
+    Layout currentLayout(HWND hwnd, LONG w, LONG h, View view) {
+        if (cachedBox.w!=w || cachedBox.h!=h)
+            cachedBox=layout(static_cast<float>(w),static_cast<float>(h),view,
+                             static_cast<float>(GetDpiForWindow(hwnd)),opts);
+        return cachedBox;
+    }
 
     static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -1389,6 +1406,7 @@ struct Visual::Impl {
     }
 
     void discardBackdrop() {
+        cachedBox={};
         backdrop.Reset();
         cacheAttempted=false;
         guides.release();
@@ -1432,16 +1450,32 @@ struct Visual::Impl {
         // Keep a complete image for exposure and WM_PRINTCLIENT. Every old
         // and new arc, highlight, inner ring and arrow fits this fixed box.
         const bool full=IsRectEmpty(&cueBounds);
+        const bool edges=opts.style==1;
+        // The perimeter covers the bars, their outlines and the tips of
+        // both chevron arms even if the previous frame had different levels.
+        const float scale=std::max(1.f,box.scale);
+        const LONG band=edges ? LONG(std::ceil(box.inset+.58f*box.weight+21.f*scale+2.f)) : 0;
         if (full) {
             std::copy_n(guides.bits,count,panel.bits);
-            if (opts.style!=1) {
-                const float reach=box.radius+box.weight+7.f*std::max(1.f,box.scale);
-                const RECT bounds{
-                    LONG(std::floor(box.center.x-reach)),LONG(std::floor(box.center.y-reach)),
-                    LONG(std::ceil(box.center.x+reach)),LONG(std::ceil(box.center.y+reach))};
-                IntersectRect(&cueBounds,&r,&bounds);
-            }
+            const float reach=box.radius*(edges?.6f:1.f)+box.weight+7.f*scale;
+            const RECT bounds{
+                LONG(std::floor(box.center.x-reach)),LONG(std::floor(box.center.y-reach)),
+                LONG(std::ceil(box.center.x+reach)),LONG(std::ceil(box.center.y+reach))};
+            IntersectRect(&cueBounds,&r,&bounds);
+        } else if (edges && (band*2>=size.cx || band*2>=size.cy)) {
+            std::copy_n(guides.bits,count,panel.bits);
         } else {
+            if (edges) {
+                const LONG rows=band*size.cx;
+                std::copy_n(guides.bits,rows,panel.bits);
+                std::copy_n(guides.bits+count-rows,rows,panel.bits+count-rows);
+                for (LONG y=band;y<size.cy-band;++y) {
+                    const auto row=y*size.cx;
+                    std::copy_n(guides.bits+row,band,panel.bits+row);
+                    const auto right=row+size.cx-band;
+                    std::copy_n(guides.bits+right,band,panel.bits+right);
+                }
+            }
             for (LONG y=cueBounds.top; y<cueBounds.bottom; ++y) {
                 const LONG offset=y*size.cx+cueBounds.left;
                 std::copy_n(guides.bits+offset,cueBounds.right-cueBounds.left,panel.bits+offset);
@@ -1454,8 +1488,9 @@ struct Visual::Impl {
         // antialiased edges of a static caption would darken or brighten.
         for (const auto pixel:glyphs) {
             const LONG i=static_cast<LONG>(pixel.index);
-            if (full || (i>=cueBounds.top*size.cx && i<cueBounds.bottom*size.cx &&
-                i%size.cx>=cueBounds.left && i%size.cx<cueBounds.right))
+            const LONG x=i%size.cx, y=i/size.cx;
+            if (full || (edges && (x<band || y<band || x>=size.cx-band || y>=size.cy-band)) ||
+                (y>=cueBounds.top && y<cueBounds.bottom && x>=cueBounds.left && x<cueBounds.right))
                 cv.span(panel.bits+i,1,pixel.value);
         }
         const bool copied=BitBlt(dc,0,0,size.cx,size.cy,panel.dc,0,0,SRCCOPY)!=FALSE;
@@ -1483,8 +1518,7 @@ struct Visual::Impl {
         RECT r{};
         if (!GetClientRect(hwnd, &r) || IsRectEmpty(&r)) return;
         const auto view=preview?View::Preview:View::Companion;
-        const auto box = layout(static_cast<float>(r.right), static_cast<float>(r.bottom),
-                                view, static_cast<float>(GetDpiForWindow(hwnd)), opts);
+        const auto box = currentLayout(hwnd,r.right,r.bottom,view);
         if (printing) {
             // Printing can change the cached caption without changing any
             // window pixels. Only a normal paint enables partial invalidation.
@@ -1665,8 +1699,8 @@ struct Visual::Impl {
 
     void drawOverlay(bool force, unsigned changed = 0x1ffu) {
         const LONG w = screen.right - screen.left, h = screen.bottom - screen.top;
-        const auto box = layout(static_cast<float>(w), static_cast<float>(h), View::Overlay,
-                                static_cast<float>(GetDpiForWindow(window)), opts);
+        if (force) cachedBox={};
+        const auto box=currentLayout(window,w,h,View::Overlay);
         const auto square = [&](float radius) {
             const float size = radius + box.weight + 7 * box.scale;
             return RECT{std::max(0L, static_cast<LONG>(std::floor(box.center.x - size))),
@@ -1731,6 +1765,7 @@ struct Visual::Impl {
             DestroyWindow(window);
         }
         preview=companion=false;
+        cachedBox={};
         for (auto& s : surfaces) s.reset();
         owner = window = nullptr;
         normal = screen = {};
@@ -1871,7 +1906,7 @@ void Visual::update(const Frame& frame, const Options& opts, int coverage) {
         if (!IsIconic(v.window)) {
             // BeginPaint clips the final BitBlt to the invalid region, which
             // also includes any unrelated area exposed by Windows.
-            const bool partial=v.softwarePanel && v.panelPresented && !IsRectEmpty(&v.cueBounds) &&
+            const bool partial=opts.style!=1 && v.softwarePanel && v.panelPresented && !IsRectEmpty(&v.cueBounds) &&
                 (!v.companion || v.caption==panelLabel(frame));
             InvalidateRect(v.window,partial?&v.cueBounds:nullptr,FALSE);
         }
