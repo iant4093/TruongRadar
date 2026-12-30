@@ -212,19 +212,19 @@ class Analyzer {
     struct StereoDip {
         float low{}, before{};
         unsigned remaining{}, falling{};
-        float follow(float previous, float current, float reference) noexcept {
+        bool follow(float previous, float current, float reference) noexcept {
             if (16.f*previous<reference) {
                 low=remaining ? std::min(low,previous) : previous;
                 before=remaining ? std::max(before,reference) : reference;
                 remaining=3;
             } else if (remaining) --remaining;
             // A cut straight from a loud sound to a quieter hit may leave
-            // no low hop at all. Ignore the old half of the analysis window
-            // on that first hop. Only the new samples can corroborate a tie.
-            if (2.f*previous>=reference && 8.f*current<reference) falling=3;
+            // no low hop at all. Count only the current 8 ms contribution
+            // to the 16 ms window. Doubling a partial attack can delay
+            // real reversals near the end of a hop.
+            if (2.f*previous>=reference && 3.f*current<reference) falling=3;
             else if (falling) --falling;
-            if (!falling || 4.f*current>=reference) return 0.f;
-            return falling==3 ? .5f*current : current;
+            return falling && 3.f*current<reference;
         }
     };
     std::array<StereoDip,2> stereoDip{};
@@ -354,7 +354,7 @@ class Analyzer {
     // Compare increases in *power* before display gain, smoothing or peak
     // aggregation. Subtracting dB levels instead would favor a quiet channel
     // when the same centered sound is added to two unequal backgrounds.
-    void measureEvents(Cues& result, float scale) noexcept {
+    void measureEvents(Cues& result, float scale, const Channel* beforeTail) noexcept {
         result.events = true;
         std::array<float,9> change{};
         std::array<std::array<float,3>,9> bands{};
@@ -379,10 +379,15 @@ class Analyzer {
             }
             if (stereo) {
                 powerLR[i]=total;
-                // A pending packet tail has no preceding hop to compare.
+                // A partial tail excludes old samples from its measurement,
+                // but the previous full hop still tells us about a drop.
+                // Compare average power so a short packet alone cannot
+                // make continuing audio appear to have faded.
+                const auto& prior=beforeTail ? beforeTail[i] : c;
+                const float current=beforeTail ? prior.sums[3]/static_cast<float>(count) : 2.f*scale*c.sums[3];
                 if (total<=6.31e-8f) stereoDip[i]={};
-                else if (!tailRead) residualLR[i]=stereoDip[i].follow(
-                    2.f*scale*c.previous[3],2.f*scale*c.sums[3],base[3].power);
+                else if (stereoDip[i].follow(2.f*scale*prior.previous[3],current,base[3].power))
+                    residualLR[i]=scale*c.sums[3];
             }
             float increase=0, onset=0;
             // Three frequency bands plus full range. The full-range cap
@@ -514,11 +519,11 @@ class Analyzer {
 
     // A shared -72 to 0 dBFS range keeps a quiet side quiet even during a loud
     // event on the other side. Background tracking affects only the accent.
-    void measure(int mode, Cues& result) noexcept {
+    void measure(int mode, Cues& result, const Channel* beforeTail=nullptr) noexcept {
         result = {};
         const float scale = 0.5f / static_cast<float>(hop);
         if (mode==4) {
-            measureEvents(result,scale);
+            measureEvents(result,scale,beforeTail);
             return;
         }
         for (unsigned i = 0; i < channels; ++i) {
@@ -597,7 +602,7 @@ public:
             for (size_t b = 0; b < c.sums.size(); ++b) residual.sums[b] -= c.reported[b];
             c.reported = c.sums;
         }
-        copy.measure(mode, tail);
+        copy.measure(mode, tail, history.data());
         return tail.active();
     }
 

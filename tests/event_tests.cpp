@@ -150,7 +150,7 @@ void afterSilence() {
 void repeatedHits(const char* label, std::initializer_list<unsigned> gaps,
                   std::initializer_list<float> amplitudes, bool nearCenter) {
     unsigned correct=0, directed=0, centered=0, falseSide=0;
-    unsigned fades=0, reversals=0;
+    unsigned fades=0, reversals=0, worst=0;
     for (unsigned prior : {0u,1u})
     for (unsigned gap : gaps)
     for (unsigned offset : {0u,41u,192u,344u})
@@ -175,10 +175,13 @@ void repeatedHits(const char* label, std::initializer_list<unsigned> gaps,
                 pair[1]+=next==0 ? .3f*hit : next==3 ? .8f*hit : hit;
             }
         };
-        unsigned seen=0;
+        unsigned seen=0, first=0;
         while (scene.elapsed<start+9*hop) {
             const auto out=scene.draw(hop,input);
-            if (scene.elapsed>start) seen|=directions(out);
+            if (scene.elapsed>start) {
+                seen|=directions(out);
+                if (seen && !first) first=scene.elapsed-start;
+            }
         }
         const auto expected=next==0?left:next==1?right:0u;
         bool mismatch=seen!=expected;
@@ -194,6 +197,10 @@ void repeatedHits(const char* label, std::initializer_list<unsigned> gaps,
         } else {
             ++directed;
             if (!mismatch) ++correct;
+            if (!gap) {
+                worst=std::max(worst,first);
+                if (!offset) check(first==hop,"clear jump to the opposite side must appear in one hop");
+            }
         }
         if (mismatch && directed-correct+falseSide+reversals<=8)
             std::printf("%s mismatch: prior %u, gap %u, offset %u, %u Hz, %.3f, next %u, saw %x\n",
@@ -201,9 +208,40 @@ void repeatedHits(const char* label, std::initializer_list<unsigned> gaps,
     }
     std::printf("%s over continuous ambience: %u/%u correct, %u/%u %s false sides.\n",
                 label,correct,directed,falseSide,centered,nearCenter?"centered or near-center":"centered");
-    if (fades) std::printf("Same-side fades: %u/%u false reversals.\n",reversals,fades);
+    if (fades) std::printf("Same-side fades: %u/%u false reversals. Worst direct reversal %.2f ms.\n",
+                           reversals,fades,1000.*worst/rate);
     std::fflush(stdout);
     check(correct==directed && !falseSide && !reversals,"a louder previous event cannot bias a quiet repeat");
+    check(worst<=2*hop,"a clear reversal must arrive within one analysis window");
+}
+
+void partialTransitions() {
+    unsigned count=0;
+    for (unsigned prior : {0u,1u})
+    for (unsigned length : {hop/8,hop/2,7*hop/8})
+    for (float hit : {.04f,.16f,.20f})
+    for (float ratio : {1.f,.8f,.3f,0.f}) {
+        Scene scene;
+        scene.profile.trail=0;
+        // The last case keeps the original tone at full strength. A
+        // shortened packet must not look like a drop in a steady sound.
+        const auto input=[=](unsigned t,float* pair) {
+            const float wave=tone(t,2000);
+            pair[prior]=(t<rate || ratio==0.f ? .4f : ratio*hit)*wave;
+            if (t>=rate) pair[1-prior]=hit*wave;
+        };
+        scene.draw(rate,input); // let the original tone fully settle
+        scene.packet(length,input);
+        audio::Cues tail;
+        check(scene.analyzer.takeTail(4,tail),"new sound present in partial packet");
+        const int expected=ratio<.5f ? (prior?7:3) : 0;
+        check(tail.side.index==expected,"a partial final hop must preserve stereo direction");
+        check(!scene.analyzer.takeTail(4,tail),"the same tail cannot trigger twice");
+        const auto out=scene.draw(hop-length,input);
+        check(directions(out)==(expected ? 1u<<expected : 0u),"tail read leaves the full hop unchanged");
+        ++count;
+    }
+    std::printf("Partial stereo transitions: %u passed, including resumed packets.\n",count);
 }
 
 void briefDipAndPacketGap() {
@@ -470,7 +508,8 @@ int wmain() {
     afterSilence();
     repeatedHits("Repeated synthetic hits",{5,9},{.04f,.07f},false);
     repeatedHits("Short-gap hits",{1,2,3},{.04f,.07f,.12f},true);
-    repeatedHits("Direct transitions",{0},{.04f,.07f,.12f},true);
+    repeatedHits("Direct transitions",{0},{.04f,.07f,.12f,.16f,.20f},true);
+    partialTransitions();
     briefDipAndPacketGap();
     detectionBeforeAggregation();
     oneShot();
