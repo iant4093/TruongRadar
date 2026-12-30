@@ -307,6 +307,7 @@ class Analyzer {
     void measureEvents(Cues& result, float scale) noexcept {
         result.events = true;
         std::array<float,9> change{};
+        std::array<std::array<float,3>,2> stereoBands{};
         constexpr float minimum = 1.e-6f; // -60 dBFS, before the profile's floor
         const auto level = [](float power) {
             return power > 6.31e-8f ? std::clamp(1.f + std::log10(power)*(10.f/72.f),0.f,1.f) : 0.f;
@@ -327,7 +328,10 @@ class Analyzer {
                 const float power=(c.sums[b]+c.previous[b])*scale;
                 const float difference=power-base[b];
                 increase=std::max(increase,difference);
-                if (power >= 4.f*base[b]) onset=std::max(onset,difference);
+                if (power >= 4.f*base[b]) {
+                    onset=std::max(onset,difference);
+                    if (channels==2 && b<3) stereoBands[i][b]=std::min(total,difference);
+                }
                 base[b]+=difference*(difference>0 ? .18f : .10f);
                 if (base[b]<1.e-14f) base[b]=0;
             }
@@ -345,6 +349,23 @@ class Analyzer {
             if (strength>=eventFloor) {
                 result.level[index]=std::max(result.level[index],strength);
                 result.accent[index]=1.f;
+            }
+        }
+        if (channels==2 && positions[0]==7 && positions[1]==3) {
+            // A swell in the lower frequencies can bury a short sound in
+            // another band. Where *both* channels detect a rise in the same
+            // band, allow that band's measured balance to support the lead.
+            // Never reverse the stronger onset or override an opposing hit.
+            const bool left=result.level[7]>result.level[3];
+            const int winner=left?7:3, other=left?3:7;
+            if (result.level[winner]>0 && change[other]>result.level[other]) {
+                for (size_t b=0; b<3; ++b) {
+                    const float a=stereoBands[left?0:1][b], c=stereoBands[left?1:0][b];
+                    if (a<minimum || c<minimum || a<=c) continue;
+                    const float strength=level(a);
+                    if (strength<eventFloor || strength<result.level[winner]-6.f/72.f) continue;
+                    change[other]=std::min(change[other],result.level[winner]-strength+level(c));
+                }
             }
         }
         result.side=clearSide(result.level,result.accent,&sideHistory,eventFloor,&change);

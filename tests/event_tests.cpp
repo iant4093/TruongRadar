@@ -266,7 +266,8 @@ void cadence(unsigned hz) {
 void backgroundSweep(unsigned hz) {
     const unsigned step=rate/hz;
     unsigned correct=0, wrong=0, missed=0, falseSide=0, stray=0;
-    for (unsigned trial=0; trial<96; ++trial) {
+    constexpr unsigned trials=480;
+    for (unsigned trial=0; trial<trials; ++trial) {
         Scene scene;
         const unsigned direction=trial%3;
         const unsigned start=rate/2+(trial*307)%step;
@@ -296,10 +297,10 @@ void backgroundSweep(unsigned hz) {
         else if (seen==(direction==0?left:right)) ++correct;
         else ++wrong;
     }
-    std::printf("Variable background at %u Hz: %u/64 correct, %u missed, %u wrong, "
-                "%u/32 centered false sides, %u stray frames.\n",hz,correct,missed,wrong,falseSide,stray);
+    std::printf("Variable background at %u Hz: %u/%u correct, %u missed, %u wrong, "
+                "%u/%u centered false sides, %u stray frames.\n",hz,correct,trials*2/3,missed,wrong,falseSide,trials/3,stray);
     std::fflush(stdout);
-    check(!wrong && !falseSide && !stray && correct==64, "known bursts over varying stereo levels");
+    check(!wrong && !falseSide && !stray && correct==trials*2/3, "known bursts over varying stereo levels");
 }
 } // namespace
 
