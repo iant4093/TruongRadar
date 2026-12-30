@@ -335,6 +335,19 @@ void routing() {
         data[5]=.04f*tone(t,1000);
     });
     check(directions(rear)==1u<<6, "a weak rear pan copy does not create a second bearing");
+    for (float followUp : {.02f,.3f}) {
+        Scene center(6,0x3f,1);
+        center.profile.trail=0;
+        const auto render=[=](unsigned t,float* data) {
+            if (t<2*hop) {
+                data[0]=data[1]=.4f*tone(t,4000);
+                data[2]=.18f*tone(t,4000);
+            } else data[2]=followUp*tone(t,125);
+        };
+        check(directions(center.draw(2*hop,render))==5u, "two front speakers reject the quieter center copy");
+        check(directions(center.draw(hop,render))==(followUp>.1f ? 2u : 0u),
+              "a delayed center tail stays dark but a strong new center hit survives");
+    }
 }
 
 void cadence(unsigned hz) {

@@ -208,6 +208,7 @@ class Analyzer {
     };
     std::array<Channel, 32> history{};
     std::array<std::array<BandReference,4>,32> backgroundPower{};
+    std::array<float,8> rejectedSpeaker{};
     std::array<int, 32> positions{};
     unsigned channels, hop, sampleRate, count = 0;
     uint64_t expectedStart = 0;
@@ -347,7 +348,10 @@ class Analyzer {
             // A full silent window ends this channel's background. Otherwise
             // a loud sound before a gap can make the next centered hit appear
             // stronger on the other side.
-            if (total<=6.31e-8f) base={};
+            if (total<=6.31e-8f) {
+                base={};
+                if (index<8) rejectedSpeaker[index]=0;
+            }
             float increase=0, onset=0;
             // Three frequency bands plus full range. The full-range cap
             // prevents a filter's residual ringing becoming a new sound.
@@ -400,6 +404,15 @@ class Analyzer {
             unsigned active=0;
             float highest=0;
             std::array<float,3> strongest{}, runnerUp{};
+            // A quieter band of a rejected copy can peak one hop later,
+            // once the other speakers have already settled. Reject only
+            // that speaker's much weaker follow-up for this single 8 ms
+            // step. A fresh strong hit still appears on its first reading.
+            for (size_t i=0;i<8;++i) {
+                if (result.level[i]+12.f/72.f<rejectedSpeaker[i])
+                    result.level[i]=result.accent[i]=0;
+            }
+            rejectedSpeaker={};
             for (size_t i=0;i<8;++i) if (result.level[i]>0) {
                 active|=1u<<i;
                 highest=std::max(highest,result.level[i]);
@@ -428,7 +441,10 @@ class Analyzer {
                     if (power>=minimum && power==strongest[b] && power>=2.f*runnerUp[b] &&
                         level(power)>=result.level[i]-6.f/72.f) distinct=true;
                 }
-                if (!distinct) result.level[i]=result.accent[i]=0;
+                if (!distinct) {
+                    rejectedSpeaker[i]=result.level[i];
+                    result.level[i]=result.accent[i]=0;
+                }
             }
         }
         result.side=clearSide(result.level,result.accent,&sideHistory,eventFloor,&change);
@@ -485,13 +501,14 @@ public:
 
     void setDetection(int value) noexcept {
         const auto next=detectionFloor(value);
-        if (next!=eventFloor) sideHistory={};
+        if (next!=eventFloor) {sideHistory={};rejectedSpeaker={};}
         eventFloor=next;
     }
 
     void reset() noexcept {
         history = {};
         backgroundPower = {};
+        rejectedSpeaker = {};
         count = 0;
         expectedStart = 0;
         sideHistory = {};
