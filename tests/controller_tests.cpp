@@ -267,6 +267,31 @@ static void exercise(Controller& c) {
     assert(!IsWindowVisible(h) && !c.live && !c.pid && c.note.find(L"display")!=wstring::npos);
     c.p().monitor.clear();
     c.smoke=true;
+    std::puts("Checking one-shot wait for a saved game");
+    c.enumerateSessions=[]() -> std::vector<App> { return {}; };
+    c.p().identity=L"C:\\Games\\Example.exe";
+    c.p().sourceName=L"Example.exe";
+    c.p().destination=2;
+    SendMessageW(h,WM_HOTKEY,1,0);
+    assert(c.waiting && c.live && c.suspended && !c.pid && !IsWindowVisible(h));
+    assert(c.gameSearch.valid() && !c.overlay.handle() && !c.companion.handle());
+    assert(!c.capture.frame().running && !c.cadence.handle() && c.coverage()==L"No capture");
+    assert(c.trayTip().find(L"Waiting for game audio")!=wstring::npos);
+    const auto cancelled=c.searchEpoch;
+    c.gameSearch.wait();
+    SendMessageW(h,WM_HOTKEY,1,0);
+    assert(!c.live && !c.waiting && !c.timerInterval && !c.pid);
+    click(Action);
+    assert(c.waiting && c.searchEpoch!=cancelled && c.gameSearch.valid());
+    c.gameSearch.wait(); c.tick();
+    assert(c.timerInterval==2000 && c.waiting && !c.pid);
+    assert(!c.resolveGame(c.searchEpoch,{{1,L"Example.exe",2,L"C:\\Other\\Example.exe"}}));
+    assert(!c.resolveGame(c.searchEpoch,{{1,L"Example.exe",2,c.p().identity},{3,L"Example.exe",4,c.p().identity}}));
+    assert(!c.capture.frame().running && !c.companion.handle());
+    SendMessageW(h,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+    assert(!c.waiting && !c.timerInterval && !c.live);
+    c.p().identity.clear(); c.p().sourceName.clear();
+    c.p().destination=0;
     std::puts("Checking display demo and pause");
     click(DemoPlay);
     assert(c.playing && !c.live && !c.capture.frame().running);
@@ -311,10 +336,17 @@ static void exercise(Controller& c) {
     AppHandle process(child.hProcess);
     FILETIME created{},end{},kernel{},user{};
     assert(GetProcessTimes(process.get(),&created,&end,&kernel,&user));
-    c.pid=child.dwProcessId;
-    c.selectedCreation=(ULONGLONG(created.dwHighDateTime)<<32)|created.dwLowDateTime;
-    assert(!watchApp(c.pid,c.selectedCreation+1));
+    const auto childStart=(ULONGLONG(created.dwHighDateTime)<<32)|created.dwLowDateTime;
+    assert(!watchApp(child.dwProcessId,childStart+1));
+    c.p().identity=path;
     click(Action);
+    assert(c.waiting && !c.pid);
+    c.gameSearch.wait(); c.tick();
+    assert(!c.resolveGame(cancelled,{{child.dwProcessId,L"Example",childStart,path}}));
+    assert(!c.resolveGame(c.searchEpoch,{{child.dwProcessId,L"Example",childStart+1,path}}));
+    assert(c.resolveGame(c.searchEpoch,{{child.dwProcessId,L"Example",childStart,path}}));
+    assert(!c.waiting && c.pid==child.dwProcessId && c.selectedCreation==childStart);
+    c.tick();
     assert(c.live && c.suspended && c.hiddenApp && !c.capture.frame().running);
     assert(c.timerInterval==180 && !c.cadence.handle());
     // Simulate notification delivery without bringing anything to the
@@ -331,6 +363,7 @@ static void exercise(Controller& c) {
     c.tick();
     assert(!c.live && !c.suspended && !c.hiddenApp && !c.pid && !c.note.empty());
     assert(!c.foreground && !c.timerInterval);
+    c.p().identity.clear();
     std::puts("Checking display changes and suspend");
     // A display change or suspend must tear down all cues. Resuming must
     // never implicitly restore capture, including while using the demo.

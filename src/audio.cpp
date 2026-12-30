@@ -182,10 +182,30 @@ const wchar_t* errorText(HRESULT hr, bool app) {
 
 } // namespace
 
+ULONGLONG audio::PacketClock::at(unsigned frames) const noexcept {
+    if (!first || first >= now || !rate) return received;
+    const auto duration = (10000000ull * frames + rate / 2) / rate;
+    const auto elapsed = now - first;
+    if (elapsed <= duration) return received;
+    const auto delay = (elapsed - duration) / 10000;
+    return delay < received ? received - delay : 0;
+}
+
+DWORD audio::reconnectDelay(HRESULT error, bool app) noexcept {
+    if (error == AUDCLNT_E_DEVICE_INVALIDATED || error == AUDCLNT_E_RESOURCES_INVALIDATED)
+        return 150;
+    if (error == AUDCLNT_E_SERVICE_NOT_RUNNING || error == RPC_E_DISCONNECTED ||
+        error == HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE)) return 1500;
+    if (app || error == AUDCLNT_E_UNSUPPORTED_FORMAT || error == E_ACCESSDENIED ||
+        error == AUDCLNT_E_WRONG_ENDPOINT_TYPE) return 0;
+    return 1500;
+}
+
 AppHandle watchApp(DWORD pid, ULONGLONG expectedCreation) {
     if (!pid || !expectedCreation) return {};
     AppHandle process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-    if (!process || expectedCreation != creationTime(process.get())) return {};
+    if (!process || expectedCreation != creationTime(process.get()) ||
+        WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) return {};
     return process;
 }
 
@@ -324,7 +344,8 @@ struct Capture::State {
         audio::Cues current;
         audio::CueBuffer queued;
         queued.revision = mode.load(std::memory_order_relaxed);
-        ULONGLONG lastPacket = 0;
+        ULONGLONG lastPacket = 0, lastSample = 0;
+        const unsigned block = std::max(1u, (format.rate + 62) / 125);
         int preset = static_cast<int>(queued.revision & modeMask);
         analyzer.setDetection(static_cast<int>((queued.revision >> 3) & 3u));
         constexpr DWORD tailWait = 20, idleWait = 100;
@@ -333,7 +354,7 @@ struct Capture::State {
             if (analyzer.hasTail() && (waited || age >= tailWait)) {
                 // A tail is a one-shot peak, never a sustained current value.
                 audio::Cues tail;
-                if (analyzer.takeTail(preset, tail)) queued.append({}, tail, lastPacket);
+                if (analyzer.takeTail(preset, tail)) queued.append({}, tail, lastSample);
             }
             if (lastPacket && age >= idleWait) {
                 analyzer.reset();
@@ -344,8 +365,11 @@ struct Capture::State {
         LARGE_INTEGER frequency{};
         QueryPerformanceFrequency(&frequency);
         HANDLE waits[]{cancel.get(), process ? process : change, ready};
-        // The process can exit while asynchronous loopback activation is pending.
+        // Activation can finish after cancellation, target exit or a change
+        // of endpoint. Never announce a stale source as live.
+        if (WaitForSingleObject(cancel.get(), 0) != WAIT_TIMEOUT) return E_ABORT;
         if (process && WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return E_ABORT;
+        if (change && WaitForSingleObject(change, 0) == WAIT_OBJECT_0) return AUDCLNT_E_DEVICE_INVALIDATED;
         hr = client->Start();
         if (FAILED(hr)) return hr;
         status(L"Live", &format);
@@ -397,7 +421,9 @@ struct Capture::State {
                 const auto now = static_cast<UINT64>(counter.QuadPart *
                     (10000000. / static_cast<double>(frequency.QuadPart)));
                 const auto start = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || timestamp > now ? 0 : timestamp;
-                const bool stale = start && now - start > 1200000;
+                const audio::PacketClock clock{start, now, GetTickCount64(), format.rate};
+                const auto packetEnd = clock.at(frames);
+                const bool stale = clock.received - packetEnd > 120;
                 const auto nextMode = mode.load(std::memory_order_relaxed);
                 if (queued.revision != nextMode) {
                     if ((nextMode & modeMask)!=static_cast<uint64_t>(preset)) analyzer.reset();
@@ -411,17 +437,29 @@ struct Capture::State {
                     analyzer.reset();
                     queued.discontinuity();
                 }
-                audio::Cues tail;
-                if (!stale && analyzer.beginPacket(start, frames, preset, tail))
-                    queued.append({}, tail, lastPacket);
-                audio::Cues peaks;
-                const bool measured = !stale && analyzer.consume(
-                    flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : data,
-                    frames, format.type, format.stride, preset, current, peaks);
+                if (!stale) {
+                    audio::Cues tail;
+                    if (analyzer.beginPacket(start, frames, preset, tail))
+                        queued.append({}, tail, lastSample);
+                    // A long packet can contain an expired onset and a fresh
+                    // reversal. Keep their ages separate while processing
+                    // each sample exactly once, including background audio.
+                    const BYTE* samples = flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : data;
+                    for (unsigned offset = 0; offset < frames;) {
+                        const auto count = std::min(block, frames - offset);
+                        audio::Cues peaks;
+                        if (analyzer.consume(samples, count, format.type, format.stride, preset, current, peaks)) {
+                            const auto end = offset + count;
+                            queued.append(current, peaks, end == frames ? packetEnd : clock.at(end));
+                        }
+                        if (samples) samples += count * format.channels * format.stride;
+                        offset += count;
+                    }
+                }
                 hr = capture->ReleaseBuffer(frames);
                 if (FAILED(hr)) break;
                 lastPacket = GetTickCount64();
-                if (measured) queued.append(current, peaks, lastPacket);
+                lastSample = packetEnd;
                 queued.tryPublish(lock, shared);
             }
         }
@@ -511,15 +549,15 @@ struct Capture::State {
             if (WaitForSingleObject(cancel.get(), 0) != WAIT_TIMEOUT) return;
             if (process && WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT)
                 return fail(L"App closed. Reopen it and start the radar again.");
-            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED) {
-                status(L"Reconnecting…");
-                WaitForSingleObject(cancel.get(), 150);
-                continue;
-            }
-            if (pid || hr == AUDCLNT_E_UNSUPPORTED_FORMAT || hr == E_ACCESSDENIED ||
-                hr == AUDCLNT_E_WRONG_ENDPOINT_TYPE) return fail(errorText(hr, pid != 0));
-            status(errorText(hr, false));
-            WaitForSingleObject(cancel.get(), 1500);
+            const auto delay = audio::reconnectDelay(hr, pid != 0);
+            if (!delay) return fail(errorText(hr, pid != 0));
+            status(pid || delay == 150 ? L"Reconnecting…" : errorText(hr, false));
+            // Retain the validated process handle across audio-service
+            // restarts. An app exit must interrupt even the long retry wait.
+            HANDLE waits[]{cancel.get(), process.get()};
+            const auto result = WaitForMultipleObjects(process ? 2 : 1, waits, FALSE, delay);
+            if (result == WAIT_OBJECT_0) return;
+            if (result == WAIT_FAILED) return fail(L"Could not monitor the selected source.");
         }
     }
 };

@@ -4,6 +4,7 @@
 #include "outputwatch.h"
 #include "signal.h"
 
+#include <audioclient.h>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -503,6 +504,61 @@ ULONGLONG created(HANDLE process) {
     return (static_cast<ULONGLONG>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
 }
 
+void packetFreshness() {
+    // All packets finish delivery at the same UI tick, but their audio was
+    // produced at different times. Expiry must include the delivery delay.
+    constexpr ULONGLONG now = 100000000;
+    const PacketClock queued{now - 1100000, now, 2000, 48000};
+    check(queued.at(480) == 1900, "a queued 10 ms packet retains its 100 ms age");
+    check(PacketClock{now - 400000, now, 2000, 44100}.at(441) == 1970,
+          "packet age accounts for the source sample rate");
+    check(PacketClock{0, now, 2000, 48000}.at(480) == 2000 &&
+          PacketClock{now + 1, now, 2000, 48000}.at(480) == 2000 &&
+          PacketClock{now - 1000, now, 2000, 48000}.at(480) == 2000,
+          "missing or future sample times cannot advance the queue clock");
+    check(PacketClock{now - 1100000, now, 10, 48000}.at(480) == 0,
+          "negative tick estimates saturate rather than wrapping");
+    Cues left, right;
+    left.level[7] = .9f;
+    right.level[3] = .4f;
+    left.events = right.events = true;
+    CueBuffer buffer;
+    buffer.append(left, left, queued.at(480));
+    check(!buffer.take(2000).active(), "late delivery cannot relight a stale onset");
+    buffer.append({}, left, queued.at(480));
+    check(!buffer.take(2000).active(), "an idle tail carries the packet's original sample time");
+    buffer.append(left, left, queued.at(384));
+    buffer.append(right, right, queued.at(4608));
+    check(buffer.take(2000).level == right.level, "old and fresh cues within one long packet expire independently");
+    const PacketClock boundary{now - 600000, now, 2000, 48000};
+    buffer.append(left, left, boundary.at(480));
+    check(buffer.take(2000).active(), "the final 50 ms onset tick is inclusive");
+    buffer.append(left, left, boundary.at(480));
+    check(!buffer.take(2001).active(), "an onset expires after 50 ms including the queue delay");
+    left.events = false;
+    buffer.append(left, left, boundary.at(480));
+    check(buffer.take(2030).active() && !buffer.take(2031).active(), "continuous readings expire after 80 ms");
+}
+
+void recoveryPolicy() {
+    for (const bool app : {true, false}) {
+        check(reconnectDelay(AUDCLNT_E_DEVICE_INVALIDATED, app) == 150 &&
+              reconnectDelay(AUDCLNT_E_RESOURCES_INVALIDATED, app) == 150,
+              "endpoint invalidation prompts quick recovery");
+        check(reconnectDelay(AUDCLNT_E_SERVICE_NOT_RUNNING, app) == 1500 &&
+              reconnectDelay(RPC_E_DISCONNECTED, app) == 1500 &&
+              reconnectDelay(HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE), app) == 1500,
+              "audio service loss permits a bounded retry rate for the same source");
+        check(!reconnectDelay(E_ACCESSDENIED, app) &&
+              !reconnectDelay(AUDCLNT_E_UNSUPPORTED_FORMAT, app) &&
+              !reconnectDelay(AUDCLNT_E_WRONG_ENDPOINT_TYPE, app), "invalid sources remain terminal");
+    }
+    check(!reconnectDelay(E_ABORT, true) && !reconnectDelay(E_INVALIDARG, true) &&
+          !reconnectDelay(E_FAIL, true), "other app activation errors fail closed");
+    check(reconnectDelay(HRESULT_FROM_WIN32(ERROR_NOT_FOUND), false) == 1500,
+          "a missing pinned output waits for the same device");
+}
+
 void outputNotifications() {
     // Exercise the production callback directly, without changing a device
     // or subscribing to any actual audio events.
@@ -629,9 +685,11 @@ void processExit() {
                          nullptr, nullptr, &startup, &child) != FALSE, "silent test process");
     CloseHandle(child.hThread);
     Capture capture;
-    capture.start({}, child.dwProcessId, created(child.hProcess));
+    const auto stamp = created(child.hProcess);
+    capture.start({}, child.dwProcessId, stamp);
     check(waitForStart(capture).running, "silent child activation");
     check(WaitForSingleObject(child.hProcess, 4000) == WAIT_OBJECT_0, "silent child exit");
+    check(!watchApp(child.dwProcessId, stamp), "an exited child with a retained handle cannot be reselected");
     CloseHandle(child.hProcess);
     Frame frame;
     for (int i = 0; i < 100; ++i) {
@@ -695,6 +753,8 @@ int wmain(int argc, wchar_t** argv) {
     stalledReader();
     idleTail();
     packetGap();
+    packetFreshness();
+    recoveryPolicy();
     packetEquivalence(48000, 2, 3, Encoding::U8, 1);
     packetEquivalence(48000, 6, 0x3f, Encoding::S24, 3);
     packetEquivalence(48000, 2, 3, Encoding::S32, 4);

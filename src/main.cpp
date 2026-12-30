@@ -9,6 +9,7 @@
 #include <cwchar>
 #include <utility>
 #include <chrono>
+#include <future>
 #include <optional>
 #include <type_traits>
 
@@ -53,6 +54,12 @@ public:
     std::optional<Config> saved;
     Capture capture;
     AppHandle hiddenApp;
+    // Never block the controls on a playback-session scan. A cancelled
+    // search may finish later but cannot resume this or another profile.
+    std::future<std::vector<App>> gameSearch;
+    decltype(&apps) enumerateSessions=apps;
+    uint64_t searchEpoch{}, pendingEpoch{};
+    bool waiting=false;
     std::unique_ptr<std::remove_pointer_t<HWINEVENTHOOK>,decltype(&UnhookWinEvent)>
         foreground{nullptr,UnhookWinEvent};
     Envelope envelope;
@@ -111,12 +118,14 @@ public:
     wstring status() const {
         if (previewOut) return L"Demo on display";
         if (!live) return L"Paused";
+        if (waiting) return L"Waiting for game audio";
         if (suspended) return L"View hidden";
         return frame.status.empty()?L"Connecting…":frame.status;
     }
     const wchar_t* sidebarStatus() const {
         if (previewOut) return L"Demo";
         if (!live) return L"Paused";
+        if (waiting) return L"Waiting";
         if (suspended) return L"View hidden";
         if (!frame.running) return L"Waiting";
         return frame.status==L"Waiting for sound" ? L"Quiet" : L"Listening";
@@ -129,6 +138,7 @@ public:
     }
     wstring coverage() {
         if (!live) return L"Silent preview";
+        if (waiting) return L"No capture";
         if (!frame.running) return L"No signal";
         if (p().coverage==2 || !mappable(frame))
             return L"Activity only";
@@ -171,7 +181,7 @@ public:
         POINT point{}; GetCursorPos(&point);
         SetForegroundWindow(hwnd);
         int result=choose(hwnd,{point.x,point.y,point.x,point.y},
-            {L"Open TruongRadar",live?L"Pause radar":previewOut?L"Stop demo":L"Start radar",L"",L"Quit"});
+            {L"Open TruongRadar",waiting?L"Cancel wait":live?L"Pause radar":previewOut?L"Stop demo":L"Start radar",L"",L"Quit"});
         PostMessageW(hwnd,WM_NULL,0,0);
         if (result==0) showMain();
         if (result==1) command(Action);
@@ -197,6 +207,11 @@ public:
         timerInterval=interval && SetTimer(hwnd,Timer,interval,nullptr)?interval:0;
     }
     void timer() {
+        if (waiting) {
+            cadence.stop();
+            windowTimer(gameSearch.valid()?125:2000);
+            return;
+        }
         const bool needed=live || (playing && (previewOut || (page<2 && IsWindowVisible(hwnd) && !IsIconic(hwnd))));
         // Windows dispatches modal dialog, menu and resize messages in a
         // separate loop. Only use the precise clock in our own live loop.
@@ -213,6 +228,8 @@ public:
         tick();
     }
     void stop(bool lost=false) {
+        waiting=false;
+        ++searchEpoch;
         // On the next manual start, re-resolve the executable instead of using a stale session.
         if (live && p().application) { pid=0; selectedCreation=0; }
         foreground.reset(); hiddenApp.reset();
@@ -230,7 +247,7 @@ public:
         return pid && focus==pid;
     }
     void displaysForRun() {
-        if ((!live && !previewOut) || !checkDisplays()) return;
+        if (waiting || (!live && !previewOut) || !checkDisplays()) return;
         const bool overlayWanted=p().destination!=1 && (previewOut || !p().application || gameFocused());
         if (overlayWanted) {
             const auto r=displays[indexOf(p().monitor,false)].rect;
@@ -259,11 +276,13 @@ public:
             if (allowSetup && !smoke && (IsIconic(hwnd)||!IsWindowVisible(hwnd))) showMain();
             return;
         }
-        if (!demoOnly && p().application && !pid) {
-            if (auto current=matchApp(p().identity)) {
-                pid=current->pid;
-                selectedCreation=current->created;
-            } else {
+        if (!demoOnly && p().application) {
+            // A session selected before a game restart may have a stale PID.
+            if (pid && !p().identity.empty() && !watchApp(pid,selectedCreation)) {
+                pid=0;
+                selectedCreation=0;
+            }
+            if (!pid && p().identity.empty()) {
                 // A global shortcut during gameplay must never activate the
                 // settings window or drop a source picker over another app.
                 if (!allowSetup) {
@@ -280,9 +299,44 @@ public:
             demoStart=GetTickCount64(); demoPause=0; playing=previewOut=true;
         } else {
             playing=false; live=true; suspended=true;
+            waiting=p().application && !pid;
             capture.setMode(p().mode,p().detection);
         }
         displaysForRun(); timer(); tick(); tray(NIM_MODIFY);
+    }
+    bool resolveGame(uint64_t epoch, const std::vector<App>& available) {
+        if (!waiting || epoch!=searchEpoch || !live || !p().application) return false;
+        const auto found=matchApp(p().identity,available);
+        if (!found || !watchApp(found->pid,found->created)) return false;
+        pid=found->pid;
+        selectedCreation=found->created;
+        waiting=false;
+        displaysForRun();
+        timer();
+        layout();
+        return live;
+    }
+    bool pollGame() {
+        if (popup || modal || sizing || editing) return false;
+        try {
+            if (gameSearch.valid()) {
+                if (gameSearch.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return false;
+                const auto result=gameSearch.get();
+                if (resolveGame(pendingEpoch,result)) return true;
+                if (!waiting || pendingEpoch==searchEpoch) {timer();return false;}
+            }
+            pendingEpoch=searchEpoch;
+            gameSearch=std::async(std::launch::async,[scan=enumerateSessions]() -> std::vector<App> {
+                if (FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return {};
+                struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
+                return scan();
+            });
+            timer();
+        } catch (...) {
+            note=L"Could not check game audio. Choose the running app again.";
+            stop(); layout();
+        }
+        return false;
     }
     void setResponse(int mode, int detection=-1) {
         if (mode<0 || mode>=int(modes.size())) return;
@@ -313,6 +367,7 @@ public:
         return f;
     }
     void tick() {
+        if (waiting && !pollGame()) return;
         const bool visible=IsWindowVisible(hwnd) && !IsIconic(hwnd);
         const auto old=frame;
         if (live) {
@@ -450,7 +505,7 @@ void Controller::layout() {
         label(Mode,y+52,L"Response",modes[pr.mode]);
         if (pr.mode==4) label(Gain,y+104,L"Detection",detectionLevels[pr.detection]);
         else label(Gain,y+104,L"Cue strength",to_wstring(pr.gain)+L"%");
-        button(Action,box(mid,btm-48,end-mid,48),live?L"Pause radar":previewOut?L"Stop demo":L"Start radar",
+        button(Action,box(mid,btm-48,end-mid,48),waiting?L"Cancel wait":live?L"Pause radar":previewOut?L"Stop demo":L"Start radar",
                Role::Primary,L"",live||previewOut?L"\xE769":L"\xE768");
     } else if (page==1) {
         label(Style,103,L"Style",styles[v.style]);
@@ -524,7 +579,8 @@ void Controller::layout() {
         DestroyWindow(old);
     }
     describe(ProfileName,L"Enter a unique profile name, up to forty characters.");
-    describe(Action,live?L"Stop capture and clear the displays.":previewOut?L"End the visual demo and clear the displays.":
+    describe(Action,waiting?L"Cancel waiting for the saved game. No audio is being captured.":
+        live?L"Stop capture and clear the displays.":previewOut?L"End the visual demo and clear the displays.":
         L"Start visualizing the selected playback source. The headset audio stays unchanged.");
     describe(SourcePick,p().application?L"App-only capture includes the selected app and its child processes.":
         L"All applications playing on this output can trigger the radar, including chat.");
@@ -587,12 +643,15 @@ void Controller::paint(HDC dc) {
     if (page<2) {
         panel(dc,box(left,103,mid-left-22,btm-103-109),pal.panel,pal.stroke);
         const int width=mid-left-50;
-        text(dc,live?L"Live preview":L"Silent preview",box(left+15,109,width/2,30),pal.ink,14,600);
+        text(dc,waiting?L"Waiting":live?L"Live preview":L"Silent preview",box(left+15,109,width/2,30),pal.ink,14,600);
         text(dc,live?coverage():L"Demo only",box(left+width/2+12,109,width/2,30),pal.accent,13,600,DT_RIGHT);
         if (!previewPanel.handle()||!IsWindowVisible(hwnd)) drawPreview(dc,preview,sample(),opts());
         if (page==0) {
             wstring hint=live?status():previewOut?L"Visual demo only. No audio capture.":
                 p().application?L"App capture includes child processes.":L"";
+            if (waiting) hint=L"Waiting for one matching game. Open it and play audio, or choose it under Listen to.";
+            else if (!live && !previewOut && p().application && !p().identity.empty())
+                hint=L"Start now or before launch. The radar waits for your saved game.";
             if (!p().application && !previewOut && (!live || (frame.running && !suspended)))
                 hint=L"Chat and notifications can light the radar. Choose your game under Listen to for game audio only.";
             if (live && !suspended && p().application && !gameFocused() && p().destination==0 && frame.running)
@@ -642,7 +701,7 @@ void Controller::paint(HDC dc) {
             row(0,L"Source",source());
             row(1,L"Display",destinations[p().destination]); row(2,L"Appearance",styles[p().view.style]);
             row(3,L"Response",modes[p().mode]); row(4,L"Direction",coverages[p().coverage]);
-            text(dc,L"Start radar reuses your saved app when one session matches. Otherwise, choose it again.",box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
+            text(dc,L"Start radar waits for one matching app. If several copies are open, choose one under Listen to.",box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
         } else text(dc,L"Use a unique name up to 40 characters long.",box(left,272,content,34),pal.dim);
     } else {
         text(dc,L"TruongRadar  ·  0.3.0-rc.4",box(left,439,content-205,34),pal.ink,18,600);

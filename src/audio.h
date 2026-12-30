@@ -8,6 +8,19 @@
 
 namespace radar {
 
+namespace audio {
+// WASAPI timestamps use 100 ns units. The UI's queue expires readings on
+// GetTickCount64 time, including any delay before the worker saw the packet.
+struct PacketClock {
+    ULONGLONG first, now, received;
+    unsigned rate;
+    ULONGLONG at(unsigned frames) const noexcept;
+};
+
+// Zero means the current source cannot be retried automatically.
+DWORD reconnectDelay(HRESULT error, bool app) noexcept;
+}
+
 struct Device { std::wstring id, name; };
 struct App {
     DWORD pid;
