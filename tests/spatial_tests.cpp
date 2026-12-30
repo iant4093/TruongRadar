@@ -70,7 +70,8 @@ struct OpenALMix {
     ALCcontext* context{};
     explicit OpenALMix(unsigned mask) {
         check(device!=nullptr,"OpenAL loopback");
-        const ALCint options[]{ALC_FORMAT_CHANNELS_SOFT,mask==3?ALC_STEREO_SOFT:ALC_7POINT1_SOFT,
+        const ALCint options[]{ALC_FORMAT_CHANNELS_SOFT,mask==3?ALC_STEREO_SOFT:
+            mask==0x3f?ALC_5POINT1_SOFT:ALC_7POINT1_SOFT,
             ALC_FORMAT_TYPE_SOFT,ALC_FLOAT_SOFT,ALC_FREQUENCY,rate,ALC_HRTF_SOFT,ALC_FALSE,0};
         context=alcCreateContext(device,options);
         check(context && alcMakeContextCurrent(context),"OpenAL mix format");
@@ -167,12 +168,62 @@ void exercise(const char* name) {
     std::fflush(stdout);
     check(passed==total,"spatial matrix to visible sectors");
 }
+
+// Bearings between speakers are mixed into multiple channels. A direction
+// must include the strongest measured speaker and stay near the emitter.
+// Weak stereo pans may go dark, but must never point the other way.
+template<class Mixer>
+void offAxis(const char* name) {
+    constexpr unsigned sectors[]{0,2,1,8,6,4,7,3};
+    unsigned trials=0, errors=0, quiet=0;
+    for (unsigned n : {2u,6u,8u}) {
+        const unsigned mask=n==2?3u:n==6?0x3fu:0x63fu;
+        Mixer mixer(mask);
+        for (int degrees=-175;degrees<180;degrees+=5) {
+            if (degrees%45==0) continue;
+            const float angle=degrees*std::numbers::pi_v<float>/180;
+            const auto pcm=mixer.render(hit((degrees+180)*11%384),n,std::sin(angle),std::cos(angle));
+            std::array<double,8> power{};
+            for (size_t k=0;k<pcm.size();++k) power[k%n]+=pcm[k]*pcm[k];
+            power[3]=0; // LFE cannot vote for a direction
+            const auto loud=std::max_element(power.begin(),power.end());
+            check(*loud>.001,"off-axis mix has a signal");
+            const unsigned principal=sectors[loud-power.begin()];
+            for (unsigned hz : {30u,60u}) {
+                ++trials;
+                const unsigned seen=read(pcm,n,mask,hz);
+                bool ok=true;
+                if (n==2) {
+                    const unsigned correct=degrees<0?128u:8u;
+                    const auto low=std::min(power[0],power[1]);
+                    if (!seen) ++quiet;
+                    ok=seen==correct || (!seen && *loud<4*low);
+                } else {
+                    ok=(seen&(1u<<principal)) && std::popcount(seen)<=2;
+                    for (int s=0;s<8;++s) if (seen&(1u<<s)) {
+                        const double delta=std::remainder((s-1)*45.-degrees,360.);
+                        if (std::abs(delta)>(n==6?90:60)) ok=false;
+                    }
+                }
+                if (!ok && ++errors<=12)
+                    std::printf("%s off-axis %uch %d deg %u Hz, strongest %u observed %x\n",
+                                name,n,degrees,hz,principal,seen);
+            }
+        }
+    }
+    std::printf("Off-axis %s: %u/%u checks passed, %u weak stereo pans left dark\n",
+                name,trials-errors,trials,quiet);
+    std::fflush(stdout);
+    check(!errors,"directions between speaker positions");
+}
 }
 
 int wmain() {
     exercise<DirectXMix>("X3DAudio");
+    offAxis<DirectXMix>("X3DAudio");
 #ifdef TRUONGRADAR_OPENAL
     exercise<OpenALMix>("OpenAL Soft");
+    offAxis<OpenALMix>("OpenAL Soft");
 #endif
     return 0;
 }
