@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <numbers>
 #include <vector>
 
@@ -146,20 +147,19 @@ void afterSilence() {
 // The quieter second hit can repeat the first direction, switch or be centered.
 // Use tones rather than the noise bursts in backgroundSweep so repeated energy
 // falls in the same frequency bands as the loud first event.
-void repeatedHits(bool shortGap) {
+void repeatedHits(const char* label, std::initializer_list<unsigned> gaps,
+                  std::initializer_list<float> amplitudes, bool nearCenter) {
     unsigned correct=0, directed=0, centered=0, falseSide=0;
-    constexpr unsigned normalGaps[]{5,9}, shortGaps[]{1,2,3};
+    unsigned fades=0, reversals=0;
     for (unsigned prior : {0u,1u})
-    for (unsigned g=0;g<(shortGap?3u:2u);++g)
+    for (unsigned gap : gaps)
     for (unsigned offset : {0u,41u,192u,344u})
     for (unsigned frequency : {500u,1000u,2000u,4000u})
-    for (float amplitude : {.04f,.07f,.12f})
-    for (unsigned next=0;next<(shortGap?5u:3u);++next) {
-        if (!shortGap && amplitude>.1f) continue;
-        const auto gap=shortGap?shortGaps[g]:normalGaps[g];
+    for (float amplitude : amplitudes)
+    for (unsigned next=0;next<(nearCenter?5u:3u);++next) {
         Scene scene;
         // Score the next onset, not the previous cue's display trail.
-        if (shortGap) scene.profile.trail=0;
+        if (gap<4) scene.profile.trail=0;
         const unsigned start=(25+gap)*hop+offset;
         const auto input=[=](unsigned t,float* pair) {
             const double seconds=double(t)/rate;
@@ -180,22 +180,30 @@ void repeatedHits(bool shortGap) {
             const auto out=scene.draw(hop,input);
             if (scene.elapsed>start) seen|=directions(out);
         }
-        if (next>=2) {
+        const auto expected=next==0?left:next==1?right:0u;
+        bool mismatch=seen!=expected;
+        if (!gap && next==prior) {
+            // An uninterrupted drop on the same speaker can simply be
+            // a fade. It need not produce a cue, but it must not reverse.
+            ++fades;
+            mismatch=(seen&~expected)!=0;
+            if (mismatch) ++reversals;
+        } else if (next>=2) {
             ++centered;
-            if (seen) ++falseSide;
+            if (mismatch) ++falseSide;
         } else {
             ++directed;
-            if (seen==(next==0?left:right)) ++correct;
+            if (!mismatch) ++correct;
         }
-        if (shortGap && seen!=(next==0?left:next==1?right:0u) && directed-correct+falseSide<=8)
-            std::printf("Short gap mismatch: prior %u, gap %u, offset %u, %u Hz, %.3f, next %u, saw %x\n",
-                        prior,gap,offset,frequency,amplitude,next,seen);
+        if (mismatch && directed-correct+falseSide+reversals<=8)
+            std::printf("%s mismatch: prior %u, gap %u, offset %u, %u Hz, %.3f, next %u, saw %x\n",
+                        label,prior,gap,offset,frequency,amplitude,next,seen);
     }
     std::printf("%s over continuous ambience: %u/%u correct, %u/%u %s false sides.\n",
-                shortGap?"Short-gap hits":"Repeated synthetic hits",correct,directed,falseSide,centered,
-                shortGap?"centered or near-center":"centered");
+                label,correct,directed,falseSide,centered,nearCenter?"centered or near-center":"centered");
+    if (fades) std::printf("Same-side fades: %u/%u false reversals.\n",reversals,fades);
     std::fflush(stdout);
-    check(correct==directed && !falseSide,"a louder previous event cannot bias a quiet repeat");
+    check(correct==directed && !falseSide && !reversals,"a louder previous event cannot bias a quiet repeat");
 }
 
 void briefDipAndPacketGap() {
@@ -460,8 +468,9 @@ void backgroundSweep(unsigned hz) {
 int wmain() {
     mixedAudio();
     afterSilence();
-    repeatedHits(false);
-    repeatedHits(true);
+    repeatedHits("Repeated synthetic hits",{5,9},{.04f,.07f},false);
+    repeatedHits("Short-gap hits",{1,2,3},{.04f,.07f,.12f},true);
+    repeatedHits("Direct transitions",{0},{.04f,.07f,.12f},true);
     briefDipAndPacketGap();
     detectionBeforeAggregation();
     oneShot();

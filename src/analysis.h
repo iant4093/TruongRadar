@@ -211,13 +211,20 @@ class Analyzer {
     // next three comparisons, without rearming a steady tone on a rebound.
     struct StereoDip {
         float low{}, before{};
-        unsigned remaining{};
-        void follow(float previous, float reference) noexcept {
+        unsigned remaining{}, falling{};
+        float follow(float previous, float current, float reference) noexcept {
             if (16.f*previous<reference) {
                 low=remaining ? std::min(low,previous) : previous;
                 before=remaining ? std::max(before,reference) : reference;
                 remaining=3;
             } else if (remaining) --remaining;
+            // A cut straight from a loud sound to a quieter hit may leave
+            // no low hop at all. Ignore the old half of the analysis window
+            // on that first hop. Only the new samples can corroborate a tie.
+            if (2.f*previous>=reference && 8.f*current<reference) falling=3;
+            else if (falling) --falling;
+            if (!falling || 4.f*current>=reference) return 0.f;
+            return falling==3 ? .5f*current : current;
         }
     };
     std::array<StereoDip,2> stereoDip{};
@@ -352,7 +359,7 @@ class Analyzer {
         std::array<float,9> change{};
         std::array<std::array<float,3>,9> bands{};
         const bool stereo=channels==2 && positions[0]==7 && positions[1]==3;
-        std::array<float,2> powerLR{};
+        std::array<float,2> powerLR{}, residualLR{};
         constexpr float minimum = 1.e-6f; // -60 dBFS, before the profile's floor
         const auto level = [](float power) {
             return power > 6.31e-8f ? std::clamp(1.f + std::log10(power)*(10.f/72.f),0.f,1.f) : 0.f;
@@ -374,7 +381,8 @@ class Analyzer {
                 powerLR[i]=total;
                 // A pending packet tail has no preceding hop to compare.
                 if (total<=6.31e-8f) stereoDip[i]={};
-                else if (!tailRead) stereoDip[i].follow(2.f*scale*c.previous[3],base[3].power);
+                else if (!tailRead) residualLR[i]=stereoDip[i].follow(
+                    2.f*scale*c.previous[3],2.f*scale*c.sums[3],base[3].power);
             }
             float increase=0, onset=0;
             // Three frequency bands plus full range. The full-range cap
@@ -428,11 +436,17 @@ class Analyzer {
             // alone beats the other channel's entire power by at least 6 dB.
             const bool rose[]{change[7]>=eventFloor,change[3]>=eventFloor};
             for (unsigned i=0;i<2;++i) {
-                const auto& dip=stereoDip[i];
+                auto& dip=stereoDip[i];
+                const int sectorIndex=positions[i];
+                // A fall alone has no direction. Only compare its residual
+                // when the other side rose on that exact hop. Otherwise a
+                // later, genuinely new opposite attack must remain visible.
+                if (dip.falling==3 && !rose[1-i]) dip.falling=0;
+                if (dip.falling && residualLR[i]>0)
+                    change[sectorIndex]=std::max(change[sectorIndex],level(residualLR[i]));
                 if (!dip.remaining || powerLR[i]<=dip.low) continue;
                 const auto rise=powerLR[i]-dip.low;
                 const float strength=level(rise);
-                const int sectorIndex=positions[i];
                 change[sectorIndex]=std::max(change[sectorIndex],strength);
                 if (rose[1-i] && powerLR[i]>=4.f*dip.low && 4.f*powerLR[i]<dip.before &&
                     rise>=4.f*powerLR[1-i] && strength>=eventFloor) {
