@@ -146,15 +146,20 @@ void afterSilence() {
 // The quieter second hit can repeat the first direction, switch or be centered.
 // Use tones rather than the noise bursts in backgroundSweep so repeated energy
 // falls in the same frequency bands as the loud first event.
-void repeatedHits() {
+void repeatedHits(bool shortGap) {
     unsigned correct=0, directed=0, centered=0, falseSide=0;
+    constexpr unsigned normalGaps[]{5,9}, shortGaps[]{1,2,3};
     for (unsigned prior : {0u,1u})
-    for (unsigned gap : {5u,9u})
+    for (unsigned g=0;g<(shortGap?3u:2u);++g)
     for (unsigned offset : {0u,41u,192u,344u})
     for (unsigned frequency : {500u,1000u,2000u,4000u})
-    for (float amplitude : {.04f,.07f})
-    for (unsigned next : {0u,1u,2u}) {
+    for (float amplitude : {.04f,.07f,.12f})
+    for (unsigned next=0;next<(shortGap?5u:3u);++next) {
+        if (!shortGap && amplitude>.1f) continue;
+        const auto gap=shortGap?shortGaps[g]:normalGaps[g];
         Scene scene;
+        // Score the next onset, not the previous cue's display trail.
+        if (shortGap) scene.profile.trail=0;
         const unsigned start=(25+gap)*hop+offset;
         const auto input=[=](unsigned t,float* pair) {
             const double seconds=double(t)/rate;
@@ -164,8 +169,10 @@ void repeatedHits() {
             if (t<25*hop) pair[prior]+=.4f*tone(t,frequency);
             if (t>=start && t<start+6*hop) {
                 const float hit=amplitude*tone(t,frequency);
-                pair[0]+=next==1 ? .3f*hit : hit;
-                pair[1]+=next==0 ? .3f*hit : hit;
+                // 0 / 1 = clearly left / right, 2 = centered. Cases 3 and
+                // 4 have only a 1.94 dB lead and should also stay dark.
+                pair[0]+=next==1 ? .3f*hit : next==4 ? .8f*hit : hit;
+                pair[1]+=next==0 ? .3f*hit : next==3 ? .8f*hit : hit;
             }
         };
         unsigned seen=0;
@@ -173,16 +180,21 @@ void repeatedHits() {
             const auto out=scene.draw(hop,input);
             if (scene.elapsed>start) seen|=directions(out);
         }
-        if (next==2) {
+        if (next>=2) {
             ++centered;
             if (seen) ++falseSide;
         } else {
             ++directed;
             if (seen==(next==0?left:right)) ++correct;
         }
+        if (shortGap && seen!=(next==0?left:next==1?right:0u) && directed-correct+falseSide<=8)
+            std::printf("Short gap mismatch: prior %u, gap %u, offset %u, %u Hz, %.3f, next %u, saw %x\n",
+                        prior,gap,offset,frequency,amplitude,next,seen);
     }
-    std::printf("Repeated synthetic hits over continuous ambience: %u/%u correct, "
-                "%u/%u centered false sides.\n",correct,directed,falseSide,centered);
+    std::printf("%s over continuous ambience: %u/%u correct, %u/%u %s false sides.\n",
+                shortGap?"Short-gap hits":"Repeated synthetic hits",correct,directed,falseSide,centered,
+                shortGap?"centered or near-center":"centered");
+    std::fflush(stdout);
     check(correct==directed && !falseSide,"a louder previous event cannot bias a quiet repeat");
 }
 
@@ -448,7 +460,8 @@ void backgroundSweep(unsigned hz) {
 int wmain() {
     mixedAudio();
     afterSilence();
-    repeatedHits();
+    repeatedHits(false);
+    repeatedHits(true);
     briefDipAndPacketGap();
     detectionBeforeAggregation();
     oneShot();

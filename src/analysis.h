@@ -206,6 +206,21 @@ class Analyzer {
             if (power<1.e-14f) power=0;
         }
     };
+    // After a loud one-sided effect, the long reference on that side can
+    // mask the next attack. Keep the low point of an 8–24 ms dip for the
+    // next three comparisons, without rearming a steady tone on a rebound.
+    struct StereoDip {
+        float low{}, before{};
+        unsigned remaining{};
+        void follow(float previous, float reference) noexcept {
+            if (16.f*previous<reference) {
+                low=remaining ? std::min(low,previous) : previous;
+                before=remaining ? std::max(before,reference) : reference;
+                remaining=3;
+            } else if (remaining) --remaining;
+        }
+    };
+    std::array<StereoDip,2> stereoDip{};
     std::array<Channel, 32> history{};
     std::array<std::array<BandReference,4>,32> backgroundPower{};
     std::array<float,8> rejectedSpeaker{};
@@ -336,6 +351,8 @@ class Analyzer {
         result.events = true;
         std::array<float,9> change{};
         std::array<std::array<float,3>,9> bands{};
+        const bool stereo=channels==2 && positions[0]==7 && positions[1]==3;
+        std::array<float,2> powerLR{};
         constexpr float minimum = 1.e-6f; // -60 dBFS, before the profile's floor
         const auto level = [](float power) {
             return power > 6.31e-8f ? std::clamp(1.f + std::log10(power)*(10.f/72.f),0.f,1.f) : 0.f;
@@ -352,6 +369,12 @@ class Analyzer {
             if (total<=6.31e-8f) {
                 base={};
                 if (index<8) rejectedSpeaker[index]=0;
+            }
+            if (stereo) {
+                powerLR[i]=total;
+                // A pending packet tail has no preceding hop to compare.
+                if (total<=6.31e-8f) stereoDip[i]={};
+                else if (!tailRead) stereoDip[i].follow(2.f*scale*c.previous[3],base[3].power);
             }
             float increase=0, onset=0;
             // Three frequency bands plus full range. The full-range cap
@@ -381,7 +404,7 @@ class Analyzer {
                 result.accent[index]=1.f;
             }
         }
-        if (channels==2 && positions[0]==7 && positions[1]==3) {
+        if (stereo) {
             // A swell in the lower frequencies can bury a short sound in
             // another band. Where *both* channels detect a rise in the same
             // band, allow that band's measured balance to support the lead.
@@ -395,6 +418,26 @@ class Analyzer {
                     const float strength=level(a);
                     if (strength<eventFloor || strength<result.level[winner]-6.f/72.f) continue;
                     change[other]=std::min(change[other],result.level[winner]-strength+level(c));
+                }
+            }
+            // If one side is still masked by its previous loud sound, a
+            // centered hit can look like an attack on the opposite side.
+            // Count the rise since the dip against that apparent lead.
+            // Only recover a same-side cue if the other channel also rose,
+            // the attack is clearly below the old sound, and the increase
+            // alone beats the other channel's entire power by at least 6 dB.
+            const bool rose[]{change[7]>=eventFloor,change[3]>=eventFloor};
+            for (unsigned i=0;i<2;++i) {
+                const auto& dip=stereoDip[i];
+                if (!dip.remaining || powerLR[i]<=dip.low) continue;
+                const auto rise=powerLR[i]-dip.low;
+                const float strength=level(rise);
+                const int sectorIndex=positions[i];
+                change[sectorIndex]=std::max(change[sectorIndex],strength);
+                if (rose[1-i] && powerLR[i]>=4.f*dip.low && 4.f*powerLR[i]<dip.before &&
+                    rise>=4.f*powerLR[1-i] && strength>=eventFloor) {
+                    result.level[sectorIndex]=std::max(result.level[sectorIndex],strength);
+                    result.accent[sectorIndex]=1.f;
                 }
             }
         } else if (channels>2) {
@@ -506,7 +549,7 @@ public:
 
     void setDetection(int value) noexcept {
         const auto next=detectionFloor(value);
-        if (next!=eventFloor) {sideHistory={};rejectedSpeaker={};}
+        if (next!=eventFloor) {sideHistory={};rejectedSpeaker={};stereoDip={};}
         eventFloor=next;
     }
 
@@ -514,6 +557,7 @@ public:
         history = {};
         backgroundPower = {};
         rejectedSpeaker = {};
+        stereoDip = {};
         count = 0;
         expectedStart = 0;
         sideHistory = {};
