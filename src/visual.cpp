@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -548,57 +549,86 @@ void remember(RECT bounds, UINT dpi) {
     } catch (...) { /* Display teardown must still complete. */ }
 }
 
-// Store only the annulus that the moving arcs can reach. Pixel angles and
-// radial offsets are stationary even as span, width, glow and colors change.
-// Each row omits the gap in the middle of the ring. A miss (including a
-// different sector at the same pixel) always uses the original calculation.
+// Partition pixels by angular distance from their speaker. Most of each
+// arc is far from the two tips. In that part only the taper changes, so
+// distances can be evaluated four at a time without testing the end cap.
+// The last few degrees use the same rounded tip as the uncached path.
 struct ArcMap {
-    struct Sample { float axis = 99.f, theta{}, error{}; };
-    struct Row {
-        int left, right, gapStart, gapEnd, base;
-        Sample* at(Sample* pixels, int x) const {
-            if (x < left || x >= right || (x >= gapStart && x < gapEnd)) return nullptr;
-            return pixels + (base + x - left - (x >= gapEnd ? gapEnd - gapStart : 0));
-        }
+    struct Sample { float along, normal, theta, error, d2; int offset; };
+    static constexpr unsigned buckets = 48;
+    struct Sector {
+        std::unique_ptr<Sample[]> pixels;
+        std::array<unsigned,buckets+1> end{};
+        bool attempted{};
+        float step{};
     };
-    std::unique_ptr<Row[]> rows;
-    std::unique_ptr<Sample[]> pixels;
-    float cx{}, cy{}, radius = -1.f, pad{};
-    int first{}, last{};
+    std::array<Sector,8> sectors{};
+    float cx{}, cy{}, radius=-1.f, pad{};
+    int stride{}, height{};
+    unsigned total{};
 
-    void prepare(float x, float y, const Layout& box) {
-        const float margin = std::max(.58f * box.weight, 1.5f * box.scale)
-                           + 5.f * std::max(1.f, box.scale) + 1.f;
-        if (cx == x && cy == y && radius == box.radius && pad == margin) return;
-        cx = x;
-        cy = y;
-        radius = box.radius;
-        pad = margin;
-        rows.reset();
-        pixels.reset();
-        // Cap memory per drawing surface. Oversized views and allocation
-        // failures use the same uncached, fully antialiased rasterizer.
-        const float outer = radius + pad, inner = std::max(0.f, radius - pad);
-        if (outer > 512.f) return;
-        first = int(std::floor(cy - outer));
-        last = int(std::ceil(cy + outer));
-        rows.reset(new (std::nothrow) Row[last - first + 1]);
-        if (!rows) return;
-        int count = 0;
-        for (int i = first; i <= last; ++i) {
-            const float dy = i - cy;
-            const float farX = std::sqrt(std::max(0.f, outer * outer - dy * dy));
-            const float nearX = std::sqrt(std::max(0.f, inner * inner - dy * dy));
-            const int left = int(std::floor(cx - farX)), right = int(std::ceil(cx + farX)) + 1;
-            const int gapStart = int(std::ceil(cx - nearX));
-            const int gapEnd = std::max(gapStart, int(std::floor(cx + nearX)));
-            rows[i - first] = {left, right, gapStart, gapEnd, count};
-            count += right - left - (gapEnd - gapStart);
+    Sector* prepare(float x, float y, const Layout& box, int w, int h, float angle, float nx, float ny) {
+        // Include maximum stroke, emphasis, contrast and antialiasing.
+        const float margin=std::max(.58f*box.weight,1.5f*box.scale)+5.f*std::max(1.f,box.scale)+.51f;
+        if (cx!=x || cy!=y || radius!=box.radius || pad!=margin || stride!=w || height!=h) {
+            sectors={}; total=0;
+            cx=x; cy=y; radius=box.radius; pad=margin; stride=w; height=h;
         }
-        if (count <= 65536) pixels.reset(new (std::nothrow) Sample[count]);
+        if (radius>500 || radius<3.f*margin) return nullptr;
+        const int slot=static_cast<int>(std::round(angle*(4.f/pi)))+1;
+        auto& s=sectors[slot];
+        if (s.attempted) return s.pixels ? &s : nullptr;
+        s.attempted=true;
+        const float outer=radius+pad, inner=radius-pad;
+        const float maxSpan=(slot==3 || slot==7) ? .781f : .347f;
+        const float maxAngle=maxSpan+std::asin((5.f*std::max(1.f,box.scale)+.51f)/inner);
+        s.step=maxAngle/buckets;
+        // Walk only the part of each scanline inside the annulus. Build
+        // on first use of each speaker. Keep memory bounded per surface.
+        const int top=std::max(0,int(std::floor(cy-outer)));
+        const int last=std::min(h-1,int(std::ceil(cy+outer)));
+        const float limit=std::tan(maxAngle);
+        const auto walk=[&](auto visit) {
+            for (int j=top;j<=last;++j) {
+                const float dy=j-cy;
+                const float farX=std::sqrt(std::max(0.f,outer*outer-dy*dy));
+                const float nearX=std::sqrt(std::max(0.f,inner*inner-dy*dy));
+                const int right=std::min(w-1,int(std::ceil(cx+farX)));
+                const int gap=int(std::ceil(cx-nearX)), resume=int(std::floor(cx+nearX));
+                for (int i=std::max(0,int(std::floor(cx-farX)));i<=right;++i) {
+                    if (i>gap && i<resume) { i=resume; if (i>right) break; }
+                    const float dx=i-cx, d2=dx*dx+dy*dy;
+                    const float along=std::abs(dx*ny-dy*nx), normal=dx*nx+dy*ny;
+                    if (normal<=0 || along>limit*normal || d2<inner*inner || d2>outer*outer) continue;
+                    visit(along,normal,d2,j*w+i);
+                }
+            }
+        };
+        unsigned count=0;
+        walk([&](float,float,float,int){++count;});
+        if (!count || total+count>65536) return nullptr;
+        s.pixels.reset(new (std::nothrow) Sample[count]);
+        if (!s.pixels) return nullptr;
+        total+=count;
+        unsigned next=0;
+        walk([&](float along,float normal,float d2,int offset){
+            const float theta=std::atan(along/normal);
+            s.pixels[next++]={along,normal,theta,std::abs(std::sqrt(d2)-radius),d2,offset};
+            ++s.end[std::min(buckets-1,unsigned(theta/s.step))+1];
+        });
+        for (unsigned k=1;k<=buckets;++k) s.end[k]+=s.end[k-1];
+        auto cursor=s.end;
+        for (unsigned k=0;k<buckets;++k) {
+            while (cursor[k]<s.end[k+1]) {
+                auto& cur=s.pixels[cursor[k]];
+                const unsigned bin=std::min(buckets-1,unsigned(cur.theta/s.step));
+                if (bin==k) ++cursor[k];
+                else std::swap(cur,s.pixels[cursor[bin]++]);
+            }
+        }
+        return &s;
     }
 };
-
 // Write into the layered window's existing premultiplied DIB to avoid
 // Direct2D software path construction and DC copies on each submission.
 // All three views share cue selection, placement, widths and palette.
@@ -614,6 +644,7 @@ struct OverlayCanvas {
                (DWORD(c.g * a + .5f) << 8) | DWORD(c.b * a + .5f);
     }
     static void span(DWORD* dst, int n, DWORD src) {
+        if (n == 1) { *dst = blendPixel(*dst,src); return; }
         blendSpan(dst, n, src);
     }
 
@@ -740,75 +771,82 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
     const DWORD highlight = cv.pack(q.highlight), fill = cv.pack(q.fill);
     const float taper = 3.28f * width / (radius * half);
     const float tipScale = std::sqrt(1.f + taper * taper);
-    const float maxReach = reach * tipScale;
-    cv.arcs.prepare(cx, cy, box);
-    auto* samples = cv.arcs.pixels.get();
-    for (int y = top; y <= bottom; ++y) {
-        const auto* row = samples && y >= cv.arcs.first && y <= cv.arcs.last
-            ? &cv.arcs.rows[y - cv.arcs.first] : nullptr;
-        const float dy = y - cy;
-        // Intersect this scanline with the annulus. Leave a one-pixel
-        // margin and let the squared distance check settle boundary pixels.
-        const float nearX = std::sqrt(std::max(0.f, minD * minD - dy * dy));
-        const float farX = std::sqrt(std::max(0.f, maxD * maxD - dy * dy));
-        const int innerLeft = int(cx - nearX) + 1, innerRight = int(cx + nearX) - 1;
-        const int last = std::min(r, int(cx + farX) + 1);
-        for (int x = std::max(l, int(cx - farX)); x <= last; ++x) {
-            if (x > innerLeft && x < innerRight) {
-                x = innerRight;
-                if (x > last) break;
-            }
-            const float dx = x - cx, d2 = dx * dx + dy * dy;
-            if (d2 < minD * minD || d2 > maxD * maxD) continue;
-            // Fold the pixel about the sector axis. The signed distance to
-            // the radial end cap switches between the tip and tapered sides.
-            const float along = std::abs(dx * ny - dy * nx);
-            const float normal = dx * nx + dy * ny;
-            const float end = along * tx - normal * ty;
-            if (end >= reach || normal <= 0) continue;
-            float d = end;
-            if (end >= 0) {
-                const float off = std::abs(along * ty + normal * tx - radius) - width * .18f;
-                if (off > 0) d = end > taper * off ? std::sqrt(end * end + off * off)
-                    : (off + end * taper) / tipScale;
-            } else {
-                // As in the Direct2D path, width varies as 1 - .82 u^4.
-                // Convert radial displacement to normal distance using its slope.
-                auto* sample = row ? row->at(samples, x) : nullptr;
-                float theta, radialError;
-                if (sample && sample->axis == angle) {
-                    theta = sample->theta;
-                    radialError = sample->error;
-                } else {
-                    const float ratio = along / normal;
-                    radialError = std::abs(std::sqrt(d2) - radius);
-                    // atan(t) <= t for t >= 0. A lower bound on the width
-                    // identifies pixels strictly inside even the widest glow.
-                    const float v = ratio / half;
-                    const float v2 = v * v;
-                    if (end < -reach && radialError + maxReach + .001f < width * (1.f - .82f * v2 * v2)) {
-                        cv.span(cv.pixels + y * cv.w + x, 1, fill);
-                        continue;
-                    }
-                    theta = std::atan(ratio);
-                    if (sample) *sample = {angle, theta, radialError};
-                }
-                const float u = theta / half;
-                const float slope = taper * u * u * u;
-                const float delta = width * (1.f - .82f * u * u * u * u);
-                const float side = radialError - delta;
-                d = std::max(end, side / std::sqrt(1.f + slope * slope));
-            }
-            DWORD* pixel = cv.pixels + y * cv.w + x;
-            auto over = [&](float alpha, DWORD full, Color c) {
-                if (alpha > 0) cv.span(pixel, 1, alpha >= 1 ? full : cv.pack(c, alpha));
-            };
-            // A one-pixel coverage ramp antialiases each independent stroke.
-            const float boundary = std::abs(d);
-            over(reach - boundary, glow, q.glow);
-            if (q.emphasize) over(1.75f * q.outline + .5f - boundary, highlight, q.highlight);
-            if (q.contrast) over(q.outline + .5f - boundary, keyline, q.keyline);
-            over(.5f - d, fill, q.fill);
+    const float lo=minD*minD, hi=maxD*maxD;
+    const auto shade=[&](int offset,float d) {
+        const float boundary=std::abs(d);
+        if (d>=reach) return;
+        DWORD value=cv.pixels[offset];
+        auto over=[&](float alpha, DWORD full, Color c) {
+            if (alpha>0) value=blendPixel(value,alpha>=1 ? full : cv.pack(c,alpha));
+        };
+        over(reach-boundary,glow,q.glow);
+        if (q.emphasize) over(1.75f*q.outline+.5f-boundary,highlight,q.highlight);
+        if (q.contrast) over(q.outline+.5f-boundary,keyline,q.keyline);
+        over(.5f-d,fill,q.fill);
+        cv.pixels[offset]=value;
+    };
+    const auto project=[&](float along,float normal,float theta,float error,int offset) {
+        const float end=along*tx-normal*ty;
+        if (end>=reach || normal<=0) return;
+        float d=end;
+        if (end>=0) {
+            const float off=std::abs(along*ty+normal*tx-radius)-width*.18f;
+            if (off>0) d=end>taper*off ? std::sqrt(end*end+off*off) : (off+end*taper)/tipScale;
+        } else {
+            const float u=theta/half;
+            const float slope=taper*u*u*u;
+            const float delta=width*(1.f-.82f*u*u*u*u);
+            d=std::max(end,(error-delta)/std::sqrt(1.f+slope*slope));
+        }
+        shade(offset,d);
+    };
+    auto* sector=cv.arcs.prepare(cx,cy,box,cv.w,cv.h,angle,nx,ny);
+    if (sector && pad<=cv.arcs.pad) {
+        const float margin=std::asin((reach+.005f)/minD);
+        const auto& ends=sector->end;
+        const unsigned middle=ends[std::min(ArcMap::buckets,unsigned(std::max(0.f,half-margin)/sector->step))];
+        const unsigned last=ends[std::min(ArcMap::buckets,1u+unsigned((half+margin)/sector->step))];
+        const auto* const data=sector->pixels.get();
+        unsigned i=0;
+        using namespace DirectX;
+        const auto halfV=XMVectorReplicate(half), taperV=XMVectorReplicate(taper);
+        const auto widthV=XMVectorReplicate(width);
+        for (;i+4<=middle;i+=4) {
+            const auto* p=data+i;
+            const auto u=XMVectorDivide(XMVectorSet(p[0].theta,p[1].theta,p[2].theta,p[3].theta),halfV);
+            const auto slope=XMVectorMultiply(XMVectorMultiply(XMVectorMultiply(taperV,u),u),u);
+            auto term=XMVectorMultiply(XMVectorReplicate(.82f),u);
+            term=XMVectorMultiply(XMVectorMultiply(XMVectorMultiply(term,u),u),u);
+            const auto delta=XMVectorMultiply(widthV,XMVectorSubtract(g_XMOne,term));
+            const auto error=XMVectorSet(p[0].error,p[1].error,p[2].error,p[3].error);
+            const auto scale=XMVectorSqrt(XMVectorAdd(g_XMOne,XMVectorMultiply(slope,slope)));
+            float values[4];
+            const auto distances=XMVectorDivide(XMVectorSubtract(error,delta),scale);
+            std::memcpy(values,&distances,sizeof values);
+            for (unsigned k=0;k<4;++k)
+                if (p[k].d2>=lo && p[k].d2<=hi) shade(p[k].offset,values[k]);
+        }
+        for (;i<last;++i) {
+            const auto& p=data[i];
+            if (p.d2<lo || p.d2>hi) continue;
+            const int y=p.offset/cv.w, x=p.offset-y*cv.w;
+            if (x>=l && x<=r && y>=top && y<=bottom) project(p.along,p.normal,p.theta,p.error,p.offset);
+        }
+        return;
+    }
+    // Oversized views and allocation failures need no cache.
+    for (int y=top;y<=bottom;++y) {
+        const float dy=y-cy;
+        const float nearX=std::sqrt(std::max(0.f,lo-dy*dy)), farX=std::sqrt(std::max(0.f,hi-dy*dy));
+        const int innerLeft=int(cx-nearX)+1, innerRight=int(cx+nearX)-1;
+        const int last=std::min(r,int(cx+farX)+1);
+        for (int x=std::max(l,int(cx-farX));x<=last;++x) {
+            if (x>innerLeft && x<innerRight) {x=innerRight; if (x>last) break;}
+            const float dx=x-cx, d2=dx*dx+dy*dy;
+            if (d2<lo || d2>hi) continue;
+            const float along=std::abs(dx*ny-dy*nx), normal=dx*nx+dy*ny;
+            if (normal>0 && along*tx-normal*ty<reach)
+                project(along,normal,std::atan(along/normal),std::abs(std::sqrt(d2)-radius),y*cv.w+x);
         }
     }
 }
@@ -1292,10 +1330,9 @@ struct Visual::Impl {
 #endif
                 if (eligible) {
                     const auto duration=std::chrono::steady_clock::now()-start;
-                    // Two slow panels plus the overlay can exceed the CPU
-                    // budget even when each target takes less than 400 us.
-                    // Straight edge strips are especially cheap in the DIB.
-                    const auto limit=std::chrono::microseconds(opts.style==1 ? 200 : 400);
+                    // Budget for two live panels and an overlay. Keep
+                    // accelerated drawing when the driver submits quickly.
+                    constexpr auto limit=std::chrono::microseconds(170);
                     if (duration>limit) ++slowDraws;
                     else if (slowDraws) --slowDraws;
                 }

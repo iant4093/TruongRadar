@@ -5,6 +5,15 @@
 #include <DirectXMath.h>
 
 namespace radar {
+// Blend one antialiased pixel in a register. Expand alternating BGRA
+// components to four 16-bit lanes for exact rounded division by 255.
+inline DWORD blendPixel(DWORD d, DWORD src) noexcept {
+    constexpr ULONGLONG pairs = 0x00ff00ff00ff00ffull;
+    const ULONGLONG x = (d | (ULONGLONG(d) << 24)) & pairs;
+    const ULONGLONG m = x * (255 - (src >> 24)) + 0x0080008000800080ull;
+    const ULONGLONG result = ((m + ((m >> 8) & pairs)) >> 8) & pairs;
+    return src + static_cast<DWORD>(result | (result >> 24));
+}
 // Source-over on premultiplied Windows DIB pixels. All paths use identical
 // rounded division by 255. A row may begin unaligned or end at a page boundary.
 inline void blendSpan(DWORD* dst, int n, DWORD src) noexcept {
@@ -45,14 +54,6 @@ inline void blendSpan(DWORD* dst, int n, DWORD src) noexcept {
     }
 #endif
     // Single pixels, including all antialiased fringes and short tails.
-    constexpr DWORD mask = 0x00ff00ff;
-    const auto scale = [inv](DWORD v) {
-        const DWORD m = (v & mask) * inv + 0x00800080;
-        return ((m + ((m >> 8) & mask)) >> 8) & mask;
-    };
-    for (; i < n; ++i) {
-        const DWORD d = dst[i];
-        dst[i] = src + scale(d) + (scale(d >> 8) << 8);
-    }
+    for (; i < n; ++i) dst[i] = blendPixel(dst[i], src);
 }
 } // namespace radar
