@@ -893,68 +893,6 @@ struct OverlayCanvas {
             }
         }
     }
-
-    void ring(Point c, float radius, Color color, float width) const {
-        if (color.a <= 0) return;
-        const float outer = .5f * (width + 1);
-        const float cx = c.x - origin.x - .5f;
-        const float cy = c.y - origin.y - .5f;
-        const float maxD = radius + outer;
-        const float minD = std::max(0.f, radius - outer);
-        const DWORD fill = pack(color);
-        const int first = std::max(0, int(std::ceil(cy - maxD)));
-        const int last = std::min(h - 1, int(std::floor(cy + maxD)));
-        if (first > last) return;
-        // Integer and half-pixel centers map the pixel grid onto itself.
-        // Share coverage across quadrants, blending each destination against
-        // its own backdrop. Clipping or asymmetric rounding can disqualify
-        // either reflection independently.
-        const bool reflectY = first + last == 2.f * cy;
-        const int stop = reflectY ? (first + last) / 2 : last;
-        const int mid = int(std::ceil(cx));
-        const int flip = int(2.f * cx);
-        const bool reflectX = flip == 2.f * cx;
-        for (int y = first; y <= stop; ++y) {
-            const float dy = cy - y;
-            const float farX = std::sqrt(std::max(0.f, maxD * maxD - dy * dy));
-            const float nearX = std::sqrt(std::max(0.f, minD * minD - dy * dy));
-            DWORD* row = pixels + y * w;
-            DWORD* other = reflectY && y * 2 < first + last ? pixels + (first + last - y) * w : nullptr;
-            auto band = [&](int l, int r, bool mirror) {
-                // On each half of a row the distance from the center is
-                // monotonic. Only the two fringes need individual coverage.
-                const auto fringe = [&](int x) {
-                    const float dx = cx - x;
-                    const float d = std::abs(std::sqrt(dx * dx + dy * dy) - radius);
-                    if (outer - d >= 1.f) return false;
-                    const DWORD src = pack(color, unit(outer - d));
-                    const auto paint = [&](int col) {
-                        row[col] = blendPixel(row[col], src);
-                        if (other) other[col] = blendPixel(other[col], src);
-                    };
-                    paint(x);
-                    if (mirror) paint(flip - x);
-                    return true;
-                };
-                while (l < r && fringe(l)) ++l;
-                while (l < r && fringe(r - 1)) --r;
-                if (l == r) return;
-                const auto solid = [&](int x) {
-                    span(row + x, r - l, fill);
-                    if (other) span(other + x, r - l, fill);
-                };
-                solid(l);
-                if (mirror) solid(flip + 1 - r);
-            };
-            const int left = std::max(0, int(std::ceil(cx - farX)));
-            const int leftEnd = std::min({w, mid, int(std::floor(cx - nearX)) + 1});
-            const int right = std::max({0, mid, int(std::ceil(cx + nearX))});
-            const int rightEnd = std::min(w, int(std::floor(cx + farX)) + 1);
-            const bool mirror = reflectX && left + rightEnd == flip + 1 && leftEnd + right == flip + 1;
-            if (!mirror && left < leftEnd) band(left, leftEnd, false);
-            if (right < rightEnd) band(right, rightEnd, mirror);
-        }
-    }
 };
 
 void paintRing(OverlayCanvas& cv, Point c, float r, const Cue& q) {
@@ -1237,9 +1175,12 @@ struct Layer {
     HGDIOBJ previous{};
     SIZE size{};
     bool lit{};
+    bool placed{};
+    POINT position{};
     ArcMap arcs;
 
     void release() {
+        placed=false;
         if (cueImage.pixels==bits) cueImage.pixels=nullptr;
         arcs = {};
         if (previous) SelectObject(dc, previous);
@@ -1298,9 +1239,16 @@ struct Layer {
     bool submit(POINT dest) {
         POINT source{};
         BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        if (!UpdateLayeredWindow(hwnd, nullptr, &dest, &size, dc, &source, 0, &blend, ULW_ALPHA))
+        // A pixel-only submission does not need a window move or resize.
+        // Any external position change clears placed in WM_WINDOWPOSCHANGED.
+        const bool stationary=placed && position.x==dest.x && position.y==dest.y;
+        placed=false;
+        if (!UpdateLayeredWindow(hwnd, nullptr, stationary?nullptr:&dest, stationary?nullptr:&size,
+                                 dc, &source, 0, &blend, ULW_ALPHA))
             return false;
         if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        position=dest;
+        placed=true;
         return true;
     }
 };
@@ -1446,6 +1394,10 @@ struct Visual::Impl {
         const bool palette = msg == WM_SETTINGCHANGE || msg == WM_SYSCOLORCHANGE ||
             msg == WM_THEMECHANGED;
         if (!self->companion && !self->preview) {
+            if (msg==WM_WINDOWPOSCHANGED) {
+                for (auto& s:self->surfaces) if (s.hwnd==hwnd) s.placed=false;
+                if (hwnd==self->notice.layer.hwnd) self->notice.layer.placed=false;
+            }
             if (msg == WM_PRINTCLIENT && wp) {
                 for (const auto& surface : self->surfaces) {
                     if (surface.hwnd == hwnd && surface.dc) {
@@ -1572,7 +1524,8 @@ struct Visual::Impl {
         slowDraws=0;
     }
 
-    bool paintSoftwarePanel(HDC dc, const RECT& r, const Layout& box, View view) try {
+    bool paintSoftwarePanel(HDC dc, const RECT& r, const Layout& box, View view,
+                            bool cuesOnly=false) try {
         const SIZE size{r.right, r.bottom};
         const auto count=static_cast<size_t>(size.cx)*size.cy;
         // Two top-down bitmaps, 8 MiB combined at the upper bound.
@@ -1674,13 +1627,38 @@ struct Visual::Impl {
         } else paintCues(cv,box,frame,opts);
         for (const auto pixel:glyphs)
             cv.span(panel.bits+pixel.index,1,pixel.value);
-        const bool copied=BitBlt(dc,0,0,size.cx,size.cy,panel.dc,0,0,SRCCOPY)!=FALSE;
+        const RECT& area=cuesOnly && !full ? cueBounds : r;
+        const bool copied=BitBlt(dc,area.left,area.top,area.right-area.left,area.bottom-area.top,
+                                 panel.dc,area.left,area.top,SRCCOPY)!=FALSE;
         GdiFlush(); // finish queued reads before the next CPU write to this DIB
         return copied;
     } catch (const std::bad_alloc&) {
         // A partial glyph or scanline list is unusable. Both callers
         // discard the cached panel and use the Direct2D fallback.
         return false;
+    }
+
+    // Once the bitmap has been shown, submit the next cue directly from
+    // this tick. Exposures, resizing, palette and caption changes still
+    // go through WM_PAINT, which always has the full panel to draw from.
+    bool submitCues() {
+        if (!softwarePanel || !panelPresented || IsRectEmpty(&cueBounds) ||
+            (companion && caption!=panelLabel(frame))) return false;
+        const auto dc=GetDC(window);
+        if (!dc) return false;
+#ifndef TRUONGRADAR_BENCHMARK
+        RECT clip{};
+        if (GetClipBox(dc,&clip)==NULLREGION) {
+            ReleaseDC(window,dc);
+            panelDeferred=true;
+            return true;
+        }
+#endif
+        const RECT r{0,0,panel.size.cx,panel.size.cy};
+        const bool drawn=paintSoftwarePanel(dc,r,cachedBox,preview?View::Preview:View::Companion,true);
+        ReleaseDC(window,dc);
+        if (!drawn) discardBackdrop();
+        return drawn;
     }
 
     // Grid, guides and tick marks only depend on layout. Drawing them once
@@ -2088,13 +2066,7 @@ void Visual::update(const Frame& frame, const Options& opts, int coverage) {
         }
 #endif
         v.panelDeferred = false;
-        if (!IsIconic(v.window)) {
-            // BeginPaint clips the final BitBlt to the invalid region, which
-            // also includes any unrelated area exposed by Windows.
-            const bool partial=opts.style!=1 && v.softwarePanel && v.panelPresented && !IsRectEmpty(&v.cueBounds) &&
-                (!v.companion || v.caption==panelLabel(frame));
-            InvalidateRect(v.window,partial?&v.cueBounds:nullptr,FALSE);
-        }
+        if (!IsIconic(v.window) && !v.submitCues()) InvalidateRect(v.window,nullptr,FALSE);
     } else if ((!same && changed) || redraw) {
         v.drawOverlay(redraw, changed);
     }

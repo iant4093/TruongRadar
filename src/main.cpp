@@ -731,7 +731,7 @@ void Controller::paint(HDC dc) {
             text(dc,hint,box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
         } else text(dc,L"Use a unique name up to 40 characters long.",box(left,272,content,34),pal.dim);
     } else {
-        text(dc,L"TruongRadar  ·  1.0.1",box(left,439,content-205,34),pal.ink,18,600);
+        text(dc,L"TruongRadar  ·  1.0.2",box(left,439,content-205,34),pal.ink,18,600);
         const wchar_t* info=config.readOnly?
             L"Could not read settings.json. Your original file is untouched. To start fresh, quit the app, rename the file in the settings folder and reopen TruongRadar.":
             saveFailed?L"Could not save changes. Make sure the settings folder is writable and has free space.":

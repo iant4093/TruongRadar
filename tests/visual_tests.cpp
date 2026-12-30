@@ -532,6 +532,19 @@ void overlayPixelTests(HWND owner, LONG left, bool large) {
     for (int style : {0, 2, 1}) {
         opts.style = style;
         double cx{}, cy{};
+        // A move imposed by Windows must cancel pixel-only submissions.
+        // Verify both the main square and the top strip with a live front cue.
+        f.level={};
+        f.level[1]=.7f;
+        draw();
+        RECT originalBounds{}, restoredBounds{};
+        check(GetWindowRect(overlay.handle(),&originalBounds)!=0,"initial overlay placement");
+        check(SetWindowPos(overlay.handle(),nullptr,originalBounds.left+11,originalBounds.top+5,
+                           0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE)!=0,"external overlay movement");
+        f.level[1]=.6f;
+        draw();
+        check(GetWindowRect(overlay.handle(),&restoredBounds) &&
+              EqualRect(&originalBounds,&restoredBounds),"overlay repairs its position on the next frame");
         for (int s = 8; s >= 0; --s) {
             f.level = {};
             f.level[s] = .9f;

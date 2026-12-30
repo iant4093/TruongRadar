@@ -222,15 +222,14 @@ class Analyzer {
             // no low hop at all. Count only the current 8 ms contribution
             // to the 16 ms window. Doubling a partial attack can delay
             // real reversals near the end of a hop.
-            // A 3 dB cut can already hide one half of a centered attack.
-            // Keep the pre-cut threshold while the two windows overlap.
-            // The reference starts decaying on the very first comparison.
-            const float threshold=.5f*reference;
+            // Even a ~1 dB cut can hide one half of a centered attack.
+            // Freeze the threshold across the overlapping windows because
+            // the reference starts decaying on the first comparison.
+            const float threshold=.8f*reference;
             if (previous>=threshold && current<threshold) {
                 falling=3;
                 fallThreshold=threshold;
-            }
-            else if (falling) --falling;
+            } else if (falling) --falling;
             return falling && current<fallThreshold;
         }
     };
@@ -414,9 +413,11 @@ class Analyzer {
             c.reported={};
             // Keep the other side's increase in the comparison even when it
             // falls below the relative gate on a loud bed of background sound.
-            change[index]=std::max(change[index],level(std::min(total,increase)));
+            const float rise=std::min(total,increase);
+            const float measured=level(rise);
+            change[index]=std::max(change[index],measured);
             onset=std::min(onset,total);
-            const float strength=onset>=minimum ? level(onset) : 0.f;
+            const float strength=onset<minimum ? 0.f : onset==rise ? measured : level(onset);
             // Discard sub-threshold events before merging successive hops,
             // so a quieter, later change cannot erase an earlier winner.
             if (strength>=eventFloor) {

@@ -219,9 +219,9 @@ void partialTransitions() {
     unsigned count=0;
     for (unsigned prior : {0u,1u})
     for (unsigned length : {hop/8,hop/2,7*hop/8})
-    // .25 and .28 cut the original tone by just 4.1 and 3.1 dB. A
-    // decaying background can cross the latter on the very next hop.
-    for (float hit : {.04f,.16f,.20f,.25f,.28f})
+    // .35 cuts the previous .4 tone by only 1.16 dB. A decaying
+    // background can cross the threshold on the very next hop.
+    for (float hit : {.04f,.16f,.20f,.25f,.28f,.30f,.32f,.34f,.35f})
     for (float ratio : {1.f,.8f,.3f,0.f}) {
         Scene scene;
         scene.profile.trail=0;
@@ -513,7 +513,8 @@ int wmain() {
     afterSilence();
     repeatedHits("Repeated synthetic hits",{5,9},{.04f,.07f},false);
     repeatedHits("Short-gap hits",{1,2,3},{.04f,.07f,.12f},true);
-    repeatedHits("Direct transitions",{0},{.04f,.07f,.12f,.16f,.20f,.25f,.26f},true);
+    repeatedHits("Direct transitions",{0},{.04f,.07f,.12f,.16f,.20f,.25f,.26f,.27f,
+                 .28f,.29f,.30f,.31f,.32f,.33f,.34f,.35f},true);
     partialTransitions();
     briefDipAndPacketGap();
     detectionBeforeAggregation();
