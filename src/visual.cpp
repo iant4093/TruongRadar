@@ -1502,6 +1502,11 @@ struct Visual::Impl {
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         switch (msg) {
+        case WM_PRINT:
+            // Printing the parent already includes the complete bitmap.
+            // Do not let the internal STATIC paint over that copy.
+            if (self->panel.hwnd) lp&=~LPARAM(PRF_CHILDREN);
+            break;
         case WM_PRINTCLIENT:
             // A caller-supplied DC cannot be the window's swap chain.
             if (wp) self->paintPanel(hwnd,reinterpret_cast<HDC>(wp),true);
@@ -1598,6 +1603,9 @@ struct Visual::Impl {
             if (panel.hwnd) DestroyWindow(panel.hwnd);
             panel.hwnd=nullptr;
             useBlit=true;
+            // A WM_PAINT DC may be clipped to only a small exposure. A
+            // full paint is needed once the opaque child is gone.
+            InvalidateRect(window,nullptr,FALSE);
             return false;
         }
         if (!(GetWindowLongPtrW(panel.hwnd,GWL_STYLE)&WS_VISIBLE))
@@ -1710,8 +1718,9 @@ struct Visual::Impl {
         } else paintCues(cv,box,frame,opts);
         for (const auto pixel:glyphs)
             cv.span(panel.bits+pixel.index,1,pixel.value);
+        const bool alreadyBlitting=useBlit;
         if (!printing && presentBitmap()) return true;
-        const RECT& area=cuesOnly && !full ? cueBounds : r;
+        const RECT& area=cuesOnly && !full && alreadyBlitting ? cueBounds : r;
         const bool copied=BitBlt(dc,area.left,area.top,area.right-area.left,area.bottom-area.top,
                                  panel.dc,area.left,area.top,SRCCOPY)!=FALSE;
         GdiFlush(); // finish queued reads before the next CPU write to this DIB
@@ -1772,6 +1781,7 @@ struct Visual::Impl {
             panelPresented=false;
             if (!paintSoftwarePanel(dc,r,box,view,false,true)) {
                 discardBackdrop();
+                InvalidateRect(hwnd,nullptr,FALSE);
                 drawDC(dc,r,box,frame,opts,view);
             }
             return;

@@ -174,7 +174,8 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
             ReleaseDC(h,dc);
             require(GetClientRect(h,&client) && !IsRectEmpty(&client));
             require(clip==SIMPLEREGION && EqualRect(&visible,&client));
-            if (auto child=GetWindow(h,GW_CHILD)) {
+            if (view->usesBitmapPanel()) {
+                const auto child=GetWindow(h,GW_CHILD);
                 RECT layer{};
                 MapWindowPoints(h,nullptr,reinterpret_cast<POINT*>(&client),2);
                 require(IsWindowVisible(child) && GetWindowRect(child,&layer) && EqualRect(&client,&layer));
@@ -222,6 +223,27 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
 #ifdef TRUONGRADAR_SCHEDULER
     scheduler::end(cpu,late);
     verifyPanels();
+    // Exercise the fallback outside the timed interval. Applying a fixed
+    // alpha to our own layered child prevents another per-pixel upload.
+    // The next update must retire it and continue on the parent bitmap.
+    if (work.preview.usesBitmapPanel()) {
+        const auto parent=work.preview.handle();
+        const auto child=GetWindow(parent,GW_CHILD);
+        require(SetLayeredWindowAttributes(child,0,255,LWA_ALPHA)!=FALSE);
+        Frame update;
+        update.running=true;
+        update.events=mode==4;
+        update.channels=8;
+        update.mask=0x63f;
+        update.level[7]=.87654f;
+        work.preview.update(update,work.p.view);
+        pump();
+        require(!IsWindow(child) && !GetWindow(parent,GW_CHILD) && work.preview.usesBitmapPanel());
+        update.level[7]=0.f;
+        work.preview.update(update,work.p.view);
+        pump();
+        require(!GetWindow(parent,GW_CHILD) && work.preview.usesBitmapPanel());
+    }
 #endif
     checkBounds();
     const auto mean=std::accumulate(wall.begin(),wall.end(),0.)/count;
