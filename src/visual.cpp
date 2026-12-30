@@ -556,9 +556,17 @@ void remember(RECT bounds, UINT dpi) {
 // The last few degrees use the same rounded tip as the uncached path.
 struct ArcMap {
     struct Sample { float along, normal, theta, error, d2; int offset; };
+    // One cache line for the four-lane body. Only the ends of an arc
+    // need the two extra distances used by the rounded cap.
+    struct alignas(16) Block {
+        float theta[4], error[4], d2[4];
+        int offset[4];
+    };
+    struct Cap { float along, normal; };
     static constexpr unsigned buckets = 48;
     struct Sector {
-        std::unique_ptr<Sample[]> pixels;
+        std::unique_ptr<Block[]> blocks;
+        std::unique_ptr<Cap[]> caps;
         std::array<unsigned,buckets+1> end{};
         bool attempted{};
         float step{};
@@ -583,7 +591,7 @@ struct ArcMap {
         const int slot=static_cast<int>(std::round(angle*(4.f/pi)))+1;
         if (static_cast<unsigned>(slot)>=sectors.size()) return nullptr;
         auto& s=sectors[slot];
-        if (s.attempted) return s.pixels ? &s : nullptr;
+        if (s.attempted) return s.blocks ? &s : nullptr;
         s.attempted=true;
         const float outer=radius+pad, inner=radius-pad;
         const float maxSpan=wide && (slot==3 || slot==7) ? .781f : .347f;
@@ -619,24 +627,31 @@ struct ArcMap {
         unsigned count=0;
         walk([&](float,float,float,int){++count;});
         if (!count || total+count>65536) return nullptr;
-        s.pixels.reset(new (std::nothrow) Sample[count]);
-        if (!s.pixels) return nullptr;
+        std::unique_ptr<Sample[]> samples(new (std::nothrow) Sample[count]);
+        if (!samples) return nullptr;
+        s.caps.reset(new (std::nothrow) Cap[count]);
+        if (!s.caps) return nullptr;
+        s.blocks.reset(new (std::nothrow) Block[(count+3)/4]);
+        if (!s.blocks) {s.caps.reset(); return nullptr;}
         total+=count;
         unsigned next=0;
         walk([&](float along,float normal,float d2,int offset){
             const float theta=std::atan(along/normal);
-            s.pixels[next++]={along,normal,theta,std::abs(std::sqrt(d2)-radius),d2,offset};
+            samples[next++]={along,normal,theta,std::abs(std::sqrt(d2)-radius),d2,offset};
             ++s.end[std::min(buckets-1,unsigned(theta/s.step))+1];
         });
         for (unsigned k=1;k<=buckets;++k) s.end[k]+=s.end[k-1];
         auto cursor=s.end;
-        for (unsigned k=0;k<buckets;++k) {
-            while (cursor[k]<s.end[k+1]) {
-                auto& cur=s.pixels[cursor[k]];
-                const unsigned bin=std::min(buckets-1,unsigned(cur.theta/s.step));
-                if (bin==k) ++cursor[k];
-                else std::swap(cur,s.pixels[cursor[bin]++]);
-            }
+        for (unsigned k=0;k<count;++k) {
+            const auto& sample=samples[k];
+            const unsigned index=cursor[std::min(buckets-1,unsigned(sample.theta/s.step))]++;
+            auto& block=s.blocks[index/4];
+            const unsigned lane=index%4;
+            block.theta[lane]=sample.theta;
+            block.error[lane]=sample.error;
+            block.d2[lane]=sample.d2;
+            block.offset[lane]=sample.offset;
+            s.caps[index]={sample.along,sample.normal};
         }
         return &s;
     }
@@ -1015,29 +1030,31 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
         const auto& ends=sector->end;
         const unsigned middle=ends[std::min(ArcMap::buckets,unsigned(std::max(0.f,half-margin)/sector->step))];
         const unsigned last=ends[std::min(ArcMap::buckets,1u+unsigned((half+margin)/sector->step))];
-        const auto* const data=sector->pixels.get();
+        const auto* const data=sector->blocks.get();
         unsigned i=0;
         using namespace DirectX;
         const auto halfV=XMVectorReplicate(half), taperV=XMVectorReplicate(taper);
         const auto widthV=XMVectorReplicate(width);
         for (;i+4<=middle;i+=4) {
-            const auto* p=data+i;
-            const auto u=XMVectorDivide(XMVectorSet(p[0].theta,p[1].theta,p[2].theta,p[3].theta),halfV);
+            const auto& p=data[i/4];
+            XMVECTOR angleV, error, square;
+            std::memcpy(&angleV,p.theta,sizeof angleV);
+            std::memcpy(&error,p.error,sizeof error);
+            std::memcpy(&square,p.d2,sizeof square);
+            const auto u=XMVectorDivide(angleV,halfV);
             const auto slope=XMVectorMultiply(XMVectorMultiply(XMVectorMultiply(taperV,u),u),u);
             auto term=XMVectorMultiply(XMVectorReplicate(.82f),u);
             term=XMVectorMultiply(XMVectorMultiply(XMVectorMultiply(term,u),u),u);
             const auto delta=XMVectorMultiply(widthV,XMVectorSubtract(g_XMOne,term));
-            const auto error=XMVectorSet(p[0].error,p[1].error,p[2].error,p[3].error);
             const auto scale=XMVectorSqrt(XMVectorAdd(g_XMOne,XMVectorMultiply(slope,slope)));
             const auto distances=XMVectorDivide(XMVectorSubtract(error,delta),scale);
 #if defined(_XM_SSE_INTRINSICS_) || defined(_XM_ARM_NEON_INTRINSICS_)
-            const auto square=XMVectorSet(p[0].d2,p[1].d2,p[2].d2,p[3].d2);
             const auto inside=XMVectorAndInt(XMVectorGreaterOrEqual(square,XMVectorReplicate(lo)),
                                              XMVectorLessOrEqual(square,XMVectorReplicate(hi)));
             const auto d=XMVectorSelect(XMVectorReplicate(reach),distances,inside);
             const auto boundary=XMVectorAbs(d);
-            DWORD values[4]={cv.pixels[p[0].offset],cv.pixels[p[1].offset],
-                             cv.pixels[p[2].offset],cv.pixels[p[3].offset]};
+            DWORD values[4]={cv.pixels[p.offset[0]],cv.pixels[p.offset[1]],
+                             cv.pixels[p.offset[2]],cv.pixels[p.offset[3]]};
             strokes::Pixels dst;
             std::memcpy(&dst,values,sizeof dst);
             const auto layer=[&](Color color,float thresholdV,FXMVECTOR distance) {
@@ -1049,19 +1066,23 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
             if(q.contrast) layer(q.keyline,q.outline+.5f,boundary);
             layer(q.fill,.5f,d);
             std::memcpy(values,&dst,sizeof values);
-            for(unsigned k=0;k<4;++k) cv.pixels[p[k].offset]=values[k];
+            for(unsigned k=0;k<4;++k) cv.pixels[p.offset[k]]=values[k];
 #else
             float values[4];
             std::memcpy(values,&distances,sizeof values);
             for (unsigned k=0;k<4;++k)
-                if (p[k].d2>=lo && p[k].d2<=hi) shade(p[k].offset,values[k]);
+                if (p.d2[k]>=lo && p.d2[k]<=hi) shade(p.offset[k],values[k]);
 #endif
         }
         for (;i<last;++i) {
-            const auto& p=data[i];
-            if (p.d2<lo || p.d2>hi) continue;
-            const int y=p.offset/cv.w, x=p.offset-y*cv.w;
-            if (x>=l && x<=r && y>=top && y<=bottom) project(p.along,p.normal,p.theta,p.error,p.offset);
+            const auto& p=data[i/4];
+            const unsigned k=i%4;
+            if (p.d2[k]<lo || p.d2[k]>hi) continue;
+            const int offset=p.offset[k], y=offset/cv.w, x=offset-y*cv.w;
+            if (x>=l && x<=r && y>=top && y<=bottom) {
+                const auto cap=sector->caps[i];
+                project(cap.along,cap.normal,p.theta[k],p.error[k],offset);
+            }
         }
         return;
     }
@@ -1259,6 +1280,8 @@ struct Visual::Impl {
     // directly into an opaque bitmap using the layered overlay rasterizer.
     Layer guides, panel;
     struct GlyphPixel { unsigned index; DWORD value; };
+    struct RestoreRun { LONG start,end; };
+    std::vector<RestoreRun> restoreRuns;
     std::vector<GlyphPixel> glyphs;
     std::wstring caption;
     static constexpr size_t panelPixelLimit=1048576;
@@ -1447,52 +1470,71 @@ struct Visual::Impl {
                 cueBounds={}; // drawing the caption used the entire working DIB
             }
         }
-        // Keep a complete image for exposure and WM_PRINTCLIENT. Every old
-        // and new arc, highlight, inner ring and arrow fits this fixed box.
+        // A full image stays available for exposures and WM_PRINTCLIENT.
+        // Precompute scanlines for every pixel a moving cue can reach:
+        // outer arcs and arrows (or edge strips), plus the inner halo.
         const bool full=IsRectEmpty(&cueBounds);
-        const bool edges=opts.style==1;
-        // The perimeter covers the bars, their outlines and the tips of
-        // both chevron arms even if the previous frame had different levels.
-        const float scale=std::max(1.f,box.scale);
-        const LONG band=edges ? LONG(std::ceil(box.inset+.58f*box.weight+21.f*scale+2.f)) : 0;
         if (full) {
             std::copy_n(guides.bits,count,panel.bits);
-            const float reach=box.radius*(edges?.6f:1.f)+box.weight+7.f*scale;
+            const bool edges=opts.style==1;
+            const float scale=std::max(1.f,box.scale);
+            const float reach=box.radius+box.weight+7.f*scale;
             const RECT bounds{
                 LONG(std::floor(box.center.x-reach)),LONG(std::floor(box.center.y-reach)),
                 LONG(std::ceil(box.center.x+reach)),LONG(std::ceil(box.center.y+reach))};
-            IntersectRect(&cueBounds,&r,&bounds);
-        } else if (edges && (band*2>=size.cx || band*2>=size.cy)) {
-            std::copy_n(guides.bits,count,panel.bits);
-        } else {
-            if (edges) {
-                const LONG rows=band*size.cx;
-                std::copy_n(guides.bits,rows,panel.bits);
-                std::copy_n(guides.bits+count-rows,rows,panel.bits+count-rows);
-                for (LONG y=band;y<size.cy-band;++y) {
-                    const auto row=y*size.cx;
-                    std::copy_n(guides.bits+row,band,panel.bits+row);
-                    const auto right=row+size.cx-band;
-                    std::copy_n(guides.bits+right,band,panel.bits+right);
+            if (edges) cueBounds=r;
+            else IntersectRect(&cueBounds,&r,&bounds);
+            restoreRuns.clear();
+            const float stroke=std::max(.58f*box.weight,1.5f*scale);
+            const float halo=stroke+6.f*scale+1.f;
+            const float arrow=stroke+(frame.events ? 20.f : 5.f)*scale+1.f;
+            const LONG band=edges ? LONG(std::ceil(box.inset+arrow)) : 0;
+            const auto append=[&](LONG y, LONG left, LONG right) {
+                left=std::max(0L,left);
+                right=std::min(size.cx,right);
+                if (right<=left) return;
+                const auto start=y*size.cx+left, end=y*size.cx+right;
+                if (!restoreRuns.empty() && restoreRuns.back().end>=start)
+                    restoreRuns.back().end=std::max(end,restoreRuns.back().end);
+                else restoreRuns.push_back({start,end});
+            };
+            const float cx=box.center.x-.5f, cy=box.center.y-.5f;
+            for (LONG y=cueBounds.top;y<cueBounds.bottom;++y) {
+                if (y<band || y>=size.cy-band) {
+                    append(y,0,size.cx);
+                    continue;
                 }
+                const float dy=cy-y;
+                const auto half=[&](float radius) {
+                    return std::sqrt(std::max(0.f,radius*radius-dy*dy));
+                };
+                const float farHalo=half(.60f*box.radius+halo);
+                const float outside=half(box.radius+stroke+6.f*scale+1.f);
+                const float inside=half(std::max(0.f,box.radius-arrow));
+                // On a tiny panel the arrows can extend inside the halo.
+                // Emit intervals in increasing order even when they overlap.
+                const float inner=half(std::max(0.f,.42f*box.radius-halo));
+                const float nearHalo=edges ? inner : std::min(inner,inside);
+                if (edges) append(y,0,band);
+                else if (outside>0) append(y,LONG(std::floor(cx-outside)),LONG(std::ceil(cx-inside))+1);
+                if (farHalo>0) {
+                    append(y,LONG(std::floor(cx-farHalo)),LONG(std::ceil(cx-nearHalo))+1);
+                    append(y,LONG(std::floor(cx+nearHalo)),LONG(std::ceil(cx+farHalo))+1);
+                }
+                if (edges) append(y,size.cx-band,size.cx);
+                else if (outside>0) append(y,LONG(std::floor(cx+inside)),LONG(std::ceil(cx+outside))+1);
             }
-            for (LONG y=cueBounds.top; y<cueBounds.bottom; ++y) {
-                const LONG offset=y*size.cx+cueBounds.left;
-                std::copy_n(guides.bits+offset,cueBounds.right-cueBounds.left,panel.bits+offset);
-            }
+        } else {
+            for (const auto& run:restoreRuns)
+                std::copy_n(guides.bits+run.start,run.end-run.start,panel.bits+run.start);
+            // Caption strokes can straddle any part of the dirty area.
+            for (const auto pixel:glyphs) panel.bits[pixel.index]=guides.bits[pixel.index];
         }
         OverlayCanvas cv{panel.bits,static_cast<int>(size.cx),static_cast<int>(size.cy),{},
                          panel.arcs,opts.emphasis!=0,frame.channels==2};
         paintCues(cv,box,frame,opts);
-        // Only composite glyphs at pixels restored above, otherwise the
-        // antialiased edges of a static caption would darken or brighten.
-        for (const auto pixel:glyphs) {
-            const LONG i=static_cast<LONG>(pixel.index);
-            const LONG x=i%size.cx, y=i/size.cx;
-            if (full || (edges && (x<band || y<band || x>=size.cx-band || y>=size.cy-band)) ||
-                (y>=cueBounds.top && y<cueBounds.bottom && x>=cueBounds.left && x<cueBounds.right))
-                cv.span(panel.bits+i,1,pixel.value);
-        }
+        for (const auto pixel:glyphs)
+            cv.span(panel.bits+pixel.index,1,pixel.value);
         const bool copied=BitBlt(dc,0,0,size.cx,size.cy,panel.dc,0,0,SRCCOPY)!=FALSE;
         GdiFlush(); // finish queued reads before the next CPU write to this DIB
         return copied;
