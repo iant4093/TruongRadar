@@ -4,7 +4,7 @@
 
 # TruongRadar
 
-See when game audio gets louder on your left or right.
+See which side a new sound comes from.
 
 [![Download Windows installer](https://img.shields.io/badge/Windows_installer-0A84FF?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.3.0-rc.3/TruongRadar-Windows-Setup.exe)
 [![Download x64 ZIP](https://img.shields.io/badge/x64_ZIP-454952?style=for-the-badge)](https://github.com/iant4093/TruongRadar/releases/download/v0.3.0-rc.3/TruongRadar-Windows-x64.zip)
@@ -16,6 +16,20 @@ See when game audio gets louder on your left or right.
 </div>
 
 TruongRadar is a free, open-source Windows app for Deaf and hard-of-hearing players. A steady engine on the right can stay visible while a new sound lights up the left. The radar leaves your playback settings alone.
+
+## New sounds
+
+Choose **Radar → Response → New sounds** to highlight sudden changes. If an engine drones on the right and a quieter sound starts on the left, the arrow can point left even while the engine is louder. A change with no clear stereo lead gets no new arrow. **Balanced** remains the default.
+
+These examples come from the Windows overlay renderer. The top row shows the same left cue in two styles. The bottom row shows examples with separate surround channels.
+
+| Center arcs · left | Screen edges · left |
+| --- | --- |
+| ![A short arc and arrow to the left of center](docs/screenshots/event-arcs.png) | ![A vertical bar and arrow on the left edge](docs/screenshots/event-edges.png) |
+| **Center arcs · front left and rear right** | **Mini radar · rear left and right side** |
+| ![Arrows at the upper left and lower right](docs/screenshots/event-surround.png) | ![Arrows at the lower left and directly to the right](docs/screenshots/event-mini.png) |
+
+**Stereo gives left and right.** Front and rear cues need a speaker map and a game that sends separate surround channels. An arrow shows a change in the audio mix. It cannot identify an enemy, a footstep or an exact bearing.
 
 ## Screenshots
 
@@ -52,8 +66,8 @@ On x64, run the installer for your Windows account. On either architecture, extr
 
 ## Try it by sight
 
-1. On **Radar**, choose **Balanced** under **Response**, then open **Mixed sounds** and select **Overlapping sounds**. The silent demo starts automatically. Watch for a brief left cue while the right stays lit. Switch to **Clear side** to see only the stronger right cue.
-2. Start your game and let it play audio. Under **Listen to**, select the game. Choose **Show on** and a display.
+1. On **Radar**, open **Mixed sounds** and select **Overlapping sounds**. In this silent demo, **New sounds** picks out the brief left cue, **Clear side** follows the louder right side and **Balanced** shows both.
+2. Start your game and let it play audio. Under **Listen to**, select the game to exclude other apps such as Discord. Choose **Show on** and a display.
 3. Select **Start radar** and switch back to the game. Press **Ctrl + Alt + R** to pause or resume. By default, closing the controls sends the app to the system tray.
 
 **Per-app capture is stereo.** A longer arc or bar means stronger audio on that side. Equal sides can mean centered speech or several sounds at once. The radar cannot identify footsteps, distance, elevation or player positions.
@@ -66,6 +80,8 @@ On x64, run the installer for your Windows account. On either architecture, extr
 
 | Goal | Setting |
 | --- | --- |
+| See a brief sound over a louder steady background | Choose **Radar → Response → New sounds**. Start with **Detection → Standard**. |
+| Get fewer arrows or pick up softer changes | In **New sounds**, select **Detection → Strong only** for fewer arrows or **Sensitive** for softer changes. **Cue strength** in that menu adjusts the displayed size independently. |
 | Keep a steady sound visible while highlighting a new one | Use **Balanced** under **Response**. |
 | Both sides light up almost constantly | Choose **Radar → Response → Clear side**. With left and right cues, only the side with a clear lead lights up. Close matches and very quiet sounds keep both sides dark. |
 | Reduce the effect of background noise | Try **Quiet**. For a direct view of the ongoing levels, use **Continuous**. |
@@ -74,7 +90,9 @@ On x64, run the installer for your Windows account. On either architecture, extr
 | Keep brief sounds visible longer | Increase **Persistence**. Lower it if cues seem to linger. |
 | Move between pages using the keyboard | Press **Ctrl + 1** through **Ctrl + 5**. Use **Tab** to move between controls and **Enter** to select. |
 
-**Clear side** compares left and right before sensitivity and persistence. A lead of at least 6 dB lights that side immediately. A smaller lead of at least 4 dB needs a second reading 8 ms later to reduce flashes. Once lit, a 3 dB lead keeps the cue visible. Sounds below −54 dBFS are ignored. Switching sides clears the old cue immediately. A brief hit can appear for one refresh and fade for up to 60 ms in silence.
+**New sounds** compares increases across frequency bands with recent background levels. The arrow fades after the change. Adjust **Appearance → Persistence** to change how long brief cues last.
+
+**Clear side** compares left and right before applying cue strength and persistence. A lead of at least 6 dB lights that side immediately. A smaller lead of at least 4 dB needs a second reading 8 ms later to reduce flashes. Once lit, a 3 dB lead keeps the cue visible. Sounds below −54 dBFS are ignored. Switching sides clears the old cue immediately. A brief hit can appear for one refresh and fade for up to 60 ms in silence.
 
 To try it without playing any audio, choose **Left and right** coverage and **Clear side**. Open the silent **Side check** demo. Watch for left, dark, right, dark. Both channels stay active throughout the demo. They have the same strength during the dark intervals.
 
@@ -120,7 +138,7 @@ pwsh -File ./tests/install.ps1
 
 On an ARM64 PC, add `-Arch arm64` to each command and use the Visual Studio ARM64 tools. Packaging writes the portable ZIP and checksums to `dist/`. The x64 build also verifies a pinned Inno Setup download and builds an installer. The installer test uses an isolated folder to check startup, repair and removal.
 
-On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v0.3.0-rc.2 download and check that user files survive removal.
+On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v0.3.0-rc.3 download and check that user files survive removal.
 
 ### Measure performance
 
@@ -132,7 +150,7 @@ After a test or benchmark build, you can repeat a specific case. This example ru
 ./build/x64/benchmark/performance.exe 20 60 1 1 2 -1 0 8 1080
 ```
 
-Arguments in order are duration in seconds, refresh rate (30 or 60), timing (0 for replay or 1 for paced), preview (0 or 1), destination (0 overlay, 1 window, 2 both), style (0 arcs, 1 edges, 2 mini), response (0 Balanced, 1 Quiet, 2 Continuous, 3 Clear side), channel count (1, 2, 6 or 8) and overlay height in pixels. Use -1 to sweep destinations, styles or responses, and 0 for all channel counts.
+Arguments in order are duration in seconds, refresh rate (30 or 60), timing (0 for replay or 1 for paced), preview (0 or 1), destination (0 overlay, 1 window, 2 both), style (0 arcs, 1 edges, 2 mini), response (0 Balanced, 1 Quiet, 2 Continuous, 3 Clear side, 4 New sounds), channel count (1, 2, 6 or 8) and overlay height in pixels. Use -1 to sweep destinations, styles or responses, and 0 for all channel counts.
 
 For a heavier workload, add a final `1` after the height. This selects a 300 px radius, 30 px thickness, **Stronger cue** emphasis and an always-visible status indicator. The default is `0` for standard sizing.
 
@@ -141,7 +159,7 @@ For a heavier workload, add a final `1` after the height. This selects a 300 px 
 
 Results depend on hardware and display settings. These tests exclude live device capture, game load, desktop composition and the time until pixels appear on a monitor.
 
-To compare the native Windows runners, start **Actions → CI → Run workflow** with the benchmark option enabled. The performance CSV for each architecture includes 576 replay cases at 30 and 60 Hz, with and without the preview, plus one 15-second paced run of Clear side using stereo and screen edges. CPU percentages refer to the logical processors on that runner.
+To compare the native Windows runners, start **Actions → CI → Run workflow** with the benchmark option enabled. The performance CSV for each architecture includes 720 replay cases at 30 and 60 Hz, with and without the preview, plus a 15-second paced run each for Clear side and New sounds using stereo and screen edges. CPU percentages refer to the logical processors on that runner.
 
 The preview and companion can reuse the overlay drawing code for small panels when Direct2D submissions are consistently slow. The benchmark reports how many panels used this path at the end of each run in `bitmap_panels`. The separate panel comparison repeats one demanding 7.1 workload with automatic selection, the original window target when available and cached bitmaps. These overrides apply only to the benchmark executable.
 
