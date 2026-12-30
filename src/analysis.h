@@ -406,22 +406,21 @@ class Analyzer {
                 for (size_t b=0;b<3;++b) strongest[b]=std::max(strongest[b],bands[i][b]);
             }
             // A source between two adjacent speakers can give a much
-            // quieter copy to the neighbor. Rear left/right are neighbors
-            // on standard layouts without a rear center. Preserve isolated
+            // quieter copy to the neighbor. Left and right can also create
+            // a phantom center on either end of the room. Preserve isolated
             // pairs across the room, even when their spectra are similar.
-            const bool neighbors=(active&((active<<1)|(active>>7))) ||
-                (active==0x50 && std::find(positions.begin(),positions.begin()+channels,5)==positions.begin()+channels);
-            // For wider spreads, keep the half-power region of the attack.
-            // Let a distinct band qualify a quieter simultaneous source.
+            const bool neighbors=(active&((active<<1)|(active>>7))) || active==0x50 || active==0x05;
+            // Keep closely matched speakers (within 3 dB for a pair or
+            // 2 dB for wider spreads). A quieter source can also qualify
+            // by leading in a band that contributes to its own hit.
             const bool spread=std::popcount(active)>=3;
-            const float margin=spread ? 3.f/72.f : 6.f/72.f;
-            const float ratio=spread ? 2.f : 4.f;
+            const float margin=spread ? 2.f/72.f : 3.f/72.f;
             if (neighbors || spread) for (size_t i=0;i<8;++i) {
                 if (!result.level[i] || result.level[i]>=highest-margin) continue;
                 bool distinct=false;
                 for (size_t b=0;b<3;++b) {
                     const auto power=bands[i][b];
-                    if (power>=minimum && power*ratio>=strongest[b] &&
+                    if (power>=minimum && power==strongest[b] &&
                         level(power)>=result.level[i]-6.f/72.f) distinct=true;
                 }
                 if (!distinct) result.level[i]=result.accent[i]=0;
