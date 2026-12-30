@@ -580,6 +580,7 @@ struct ArcMap {
     struct Sector {
         std::unique_ptr<Block[]> blocks;
         std::unique_ptr<Cap[]> caps;
+        std::unique_ptr<int[]> mirrors;
         std::unique_ptr<unsigned[]> cut;
         std::array<unsigned,buckets+1> end{};
         bool attempted{};
@@ -592,7 +593,7 @@ struct ArcMap {
     unsigned total{};
 
     Sector* prepare(float x, float y, const Layout& box, int w, int h, float angle, float nx, float ny,
-                    bool emphasis, bool stereo) {
+                    bool emphasis, bool stereo, bool transparent) {
         // Size the annulus to the largest stroke this layout can actually
         // draw. Stereo spans more than one sector, but only on the sides.
         const float outline=box.highContrast ? 1.5f : (emphasis ? 2.f : 1.f);
@@ -611,6 +612,20 @@ struct ArcMap {
         const float maxSpan=wide && (slot==3 || slot==7) ? .781f : .347f;
         const float maxAngle=maxSpan+std::asin((2.5f*outline*std::max(1.f,box.scale)+.51f)/inner);
         s.step=maxAngle/buckets;
+        // A thick, isolated overlay arc on a square pixel grid is symmetric
+        // about its speaker axis. Only one half needs shading when even the
+        // widest cap stays inside its octant. Panels have nonuniform guides,
+        // and clipped or overlapping sectors need independent blending.
+        const bool reflect=transparent && !wide && box.weight>=14 && maxAngle<pi/8.f &&
+            w==h && 2.f*cx==w-1 && 2.f*cy==h-1 && outer<=cx;
+        const auto mirror=[&](int col,int row) {
+            switch (slot%4) {
+            case 0: return col*w+row;
+            case 1: return row*w+(w-1-col);
+            case 2: return (h-1-col)*w+(w-1-row);
+            default:return (h-1-row)*w+col;
+            }
+        };
         // Walk only the part of each scanline inside the annulus. Build
         // on first use of each speaker. Keep memory bounded per surface.
         // Bound the first draw by the maximum chord plus stroke padding.
@@ -634,15 +649,20 @@ struct ArcMap {
                     const float dx=i-cx, d2=dx*dx+dy*dy;
                     const float along=std::abs(dx*ny-dy*nx), normal=dx*nx+dy*ny;
                     if (normal<=0 || along>limit*normal || d2<inner*inner || d2>outer*outer) continue;
+                    if (reflect && j*w+i>mirror(i,j)) continue;
                     visit(along,normal,d2,j*w+i);
                 }
             }
         };
         unsigned count=0;
         walk([&](float,float,float,int){++count;});
-        if (!count || total+count>65536) return nullptr;
+        if (!count || total+count>98304) return nullptr;
         std::unique_ptr<Sample[]> samples(new (std::nothrow) Sample[count]);
         if (!samples) return nullptr;
+        if (reflect) {
+            s.mirrors.reset(new(std::nothrow) int[count]);
+            if (!s.mirrors) return nullptr;
+        }
         s.caps.reset(new (std::nothrow) Cap[count]);
         if (!s.caps) return nullptr;
         s.blocks.reset(new (std::nothrow) Block[(count+3)/4]);
@@ -673,6 +693,7 @@ struct ArcMap {
         for (unsigned k=0;k<count;++k) {
             const auto& sample=samples[k];
             const unsigned index=starts[bucket(sample.theta,sample.error)]++;
+            if (reflect) s.mirrors[index]=mirror(sample.offset%w,sample.offset/w);
             auto& block=s.blocks[index/4];
             const unsigned lane=index%4;
             block.theta[lane]=sample.theta;
@@ -693,6 +714,8 @@ struct OverlayCanvas {
     Point origin;
     ArcMap& arcs;
     bool emphasis, stereo;
+    bool transparent{};
+    bool sharedHalo{};
 
     static DWORD pack(Color c, float coverage = 1.f) {
         const float a = c.a * coverage * 255.f;
@@ -895,10 +918,6 @@ struct OverlayCanvas {
     }
 };
 
-void paintRing(OverlayCanvas& cv, Point c, float r, const Cue& q) {
-    halo::draw(cv,c,r,q);
-}
-
 // The four samples need not be adjacent in memory. Each lane contains
 // one complete BGRA pixel. Keep stroke compositing in registers, using
 // the same integer rounding as blendPixel at every layer.
@@ -1001,7 +1020,7 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
         }
         shade(offset,d);
     };
-    auto* sector=cv.arcs.prepare(cx,cy,box,cv.w,cv.h,angle,nx,ny,cv.emphasis,cv.stereo);
+    auto* sector=cv.arcs.prepare(cx,cy,box,cv.w,cv.h,angle,nx,ny,cv.emphasis,cv.stereo,cv.transparent);
     if (sector && pad<=cv.arcs.pad) {
         const float margin=std::asin((reach+.005f)/minD);
         const auto& ends=sector->end;
@@ -1096,6 +1115,10 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
                 project(cap.along,cap.normal,p.theta[k],p.error[k],offset);
             }
         }
+        if (sector->mirrors) {
+            for (unsigned k=0;k<last;++k)
+                cv.pixels[sector->mirrors[k]]=cv.pixels[data[k/4].offset[k%4]];
+        }
         return;
     }
     // Oversized views and allocation failures need no cache.
@@ -1132,18 +1155,19 @@ struct CueImage {
         return pixels && frame.running && !frame.failed && !box.highContrast &&
             radius==box.radius && weight==box.weight && scale==box.scale &&
             opts==o && channels==frame.channels && events==frame.events &&
-            levels==frame.level && accents==frame.accent &&
+            (o.style==1 ? levels[8]==frame.level[8] && accents[8]==frame.accent[8] :
+                          levels==frame.level && accents==frame.accent) &&
             box.center.x-center.x==std::floor(box.center.x-center.x) &&
             box.center.y-center.y==std::floor(box.center.y-center.y);
     }
 
     void composite(DWORD* out,const DWORD* background,int x,int y,int count) const {
         if (y<0 || y>=height || x>=width || x+count<=0) {
-            std::copy_n(background,count,out);
+            if (background!=out) std::copy_n(background,count,out);
             return;
         }
         const int begin=std::max(0,-x), end=std::min(count,width-x);
-        if (begin) std::copy_n(background,begin,out);
+        if (begin && background!=out) std::copy_n(background,begin,out);
         const auto* src=pixels+y*width+(x+begin);
         int i=begin;
 #if defined(_XM_SSE_INTRINSICS_)
@@ -1160,10 +1184,41 @@ struct CueImage {
         }
 #endif
         for (;i<end;++i) out[i]=blendPixel(background[i],*src++);
-        if (end<count) std::copy_n(background+end,count-end,out+end);
+        if (end<count && background!=out) std::copy_n(background+end,count-end,out+end);
     }
 };
 thread_local CueImage cueImage;
+
+void paintRing(OverlayCanvas& cv, Point c, float r, const Cue& q) {
+    if (!cv.sharedHalo) {
+        halo::draw(cv,c,r,q);
+        return;
+    }
+    // In edge mode the fifth layer contains only the neutral halo. Reuse
+    // its exact scanlines after the bars and before the event markers.
+    const int offsetX=int(cueImage.center.x-c.x), offsetY=int(cueImage.center.y-c.y);
+    const float pad=.5f*(q.width+6*q.outline+1)+.01f;
+    const float outer=r+pad,inner=std::max(0.f,r-pad);
+    const int first=std::max(0,int(std::floor(c.y-outer)));
+    const int bottom=std::min(cv.h,int(std::ceil(c.y+outer)));
+    for (int y=first;y<bottom;++y) {
+        const float dy=y+.5f-c.y;
+        const auto extent=[&](float radius) {
+            return std::sqrt(std::max(0.f,radius*radius-dy*dy));
+        };
+        const float a=extent(outer),b=extent(inner);
+        const auto blend=[&](int left,int right) {
+            left=std::max(0,left);
+            right=std::min(cv.w,right);
+            if (right<=left) return;
+            auto* row=cv.pixels+y*cv.w+left;
+            cueImage.composite(row,row,left+offsetX,y+offsetY,right-left);
+        };
+        const int mid=int(std::ceil(c.x-b));
+        blend(int(std::floor(c.x-a)),mid);
+        blend(std::max(mid,int(std::floor(c.x+b))),int(std::ceil(c.x+a)));
+    }
+}
 
 // UpdateLayeredWindow copies an entire surface. A ring owns just its bounding
 // square. Edges use thin, non-overlapping strips and one small neutral region.
@@ -1228,9 +1283,10 @@ struct Layer {
         std::fill_n(bits, static_cast<size_t>(size.cx) * size.cy, 0u);
         OverlayCanvas cv{bits, static_cast<int>(size.cx), static_cast<int>(size.cy),
                          {static_cast<float>(region.left), static_cast<float>(region.top)},
-                         arcs,o.emphasis!=0,frame.channels==2};
+                         arcs,o.emphasis!=0,frame.channels==2,true};
         paintCues(cv, box, frame, o, sectors);
-        if (sectors==0x1ffu && o.style!=1 && frame.running && !frame.failed && !box.highContrast) {
+        const bool square=o.style==1 ? sectors==(1u<<8) : sectors==0x1ffu;
+        if (square && frame.running && !frame.failed && !box.highContrast) {
             cueImage={bits,cv.w,cv.h,{box.center.x-cv.origin.x,box.center.y-cv.origin.y},
                       box.radius,box.weight,box.scale,o,frame.level,frame.accent,frame.channels,frame.events};
         }
@@ -1365,6 +1421,7 @@ struct Visual::Impl {
     static constexpr size_t panelPixelLimit=1048576;
     bool softwarePanel{}, fallbackTarget{};
     RECT cueBounds{};
+    bool useBlit{};
     bool panelPresented{};
     unsigned slowDraws{};
     RECT screen{}, normal{};
@@ -1515,7 +1572,8 @@ struct Visual::Impl {
         backdrop.Reset();
         cacheAttempted=false;
         guides.release();
-        panel.release();
+        panel.reset();
+        useBlit=false;
         glyphs.clear();
         caption.clear();
         cueBounds={};
@@ -1524,8 +1582,31 @@ struct Visual::Impl {
         slowDraws=0;
     }
 
+    // The software panel owns a full, opaque bitmap. Transfer that image in
+    // one submission to a child confined to the panel client area. Keeping
+    // the frame and captions on the parent preserves its normal controls.
+    bool presentBitmap() {
+        if (useBlit) return false;
+        if (!panel.hwnd) {
+            panel.hwnd=CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_NOACTIVATE,
+                L"STATIC",L"",WS_CHILD,0,0,panel.size.cx,panel.size.cy,window,nullptr,
+                GetModuleHandleW(nullptr),nullptr);
+        }
+        POINT source{};
+        if (!panel.hwnd || !UpdateLayeredWindow(panel.hwnd,nullptr,nullptr,nullptr,
+                                                panel.dc,&source,0,nullptr,ULW_OPAQUE)) {
+            if (panel.hwnd) DestroyWindow(panel.hwnd);
+            panel.hwnd=nullptr;
+            useBlit=true;
+            return false;
+        }
+        if (!(GetWindowLongPtrW(panel.hwnd,GWL_STYLE)&WS_VISIBLE))
+            ShowWindow(panel.hwnd,SW_SHOWNOACTIVATE);
+        return true;
+    }
+
     bool paintSoftwarePanel(HDC dc, const RECT& r, const Layout& box, View view,
-                            bool cuesOnly=false) try {
+                            bool cuesOnly=false, bool printing=false) try {
         const SIZE size{r.right, r.bottom};
         const auto count=static_cast<size_t>(size.cx)*size.cy;
         // Two top-down bitmaps, 8 MiB combined at the upper bound.
@@ -1556,7 +1637,8 @@ struct Visual::Impl {
         // A full image stays available for exposures and WM_PRINTCLIENT.
         // Precompute scanlines for every pixel a moving cue can reach:
         // outer arcs and arrows (or edge strips), plus the inner halo.
-        const bool shared=cueImage.matches(box,frame,opts);
+        const bool match=cueImage.matches(box,frame,opts);
+        const bool shared=match && opts.style!=1;
         const bool full=IsRectEmpty(&cueBounds);
         if (full) {
             std::copy_n(guides.bits,count,panel.bits);
@@ -1617,6 +1699,7 @@ struct Visual::Impl {
         }
         OverlayCanvas cv{panel.bits,static_cast<int>(size.cx),static_cast<int>(size.cy),{},
                          panel.arcs,opts.emphasis!=0,frame.channels==2};
+        cv.sharedHalo=match && opts.style==1;
         if (shared) {
             const int x=int(cueImage.center.x-box.center.x);
             const int y=int(cueImage.center.y-box.center.y);
@@ -1627,6 +1710,7 @@ struct Visual::Impl {
         } else paintCues(cv,box,frame,opts);
         for (const auto pixel:glyphs)
             cv.span(panel.bits+pixel.index,1,pixel.value);
+        if (!printing && presentBitmap()) return true;
         const RECT& area=cuesOnly && !full ? cueBounds : r;
         const bool copied=BitBlt(dc,area.left,area.top,area.right-area.left,area.bottom-area.top,
                                  panel.dc,area.left,area.top,SRCCOPY)!=FALSE;
@@ -1686,7 +1770,7 @@ struct Visual::Impl {
             // Printing can change the cached caption without changing any
             // window pixels. Only a normal paint enables partial invalidation.
             panelPresented=false;
-            if (!paintSoftwarePanel(dc,r,box,view)) {
+            if (!paintSoftwarePanel(dc,r,box,view,false,true)) {
                 discardBackdrop();
                 drawDC(dc,r,box,frame,opts,view);
             }
@@ -1902,9 +1986,12 @@ struct Visual::Impl {
             const unsigned mask = edges ? groups[i] : 0x1ffu;
             if (!force && !(mask & changed)) continue;
             const bool needed = (mask & lit) != 0;
-            if (i && !needed) {
-                if (s.lit) ShowWindow(s.hwnd, SW_HIDE);
-                s.lit = false;
+            // Clear a spent strip once. Keep its transparent, click-through
+            // window ready for the next onset without hiding and reshowing
+            // the surface on every short transient.
+            if (i && !needed && (force || !s.lit)) {
+                if (force && s.hwnd) ShowWindow(s.hwnd,SW_HIDE);
+                s.lit=false;
                 continue;
             }
             if (!force && !s.lit && !needed) continue;

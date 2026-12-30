@@ -243,7 +243,7 @@ class Analyzer {
     uint64_t expectedStart = 0;
     SideHistory sideHistory;
     float eventFloor=detectionFloor(1);
-    bool tailRead = false;
+    unsigned reportedFrames = 0;
     float lowRate, highRate;
 
     void add(Channel& c, float sample) noexcept {
@@ -390,7 +390,7 @@ class Analyzer {
                 // Compare average power so a short packet alone cannot
                 // make continuing audio appear to have faded.
                 const auto& prior=beforeTail ? beforeTail[i] : c;
-                const float current=beforeTail ? prior.sums[3]/static_cast<float>(count) : 2.f*scale*c.sums[3];
+                const float current=beforeTail ? c.sums[3]/static_cast<float>(count) : 2.f*scale*c.sums[3];
                 if (total<=6.31e-8f) stereoDip[i]={};
                 else if (stereoDip[i].follow(2.f*scale*prior.previous[3],current,base[3].power))
                     residualLR[i]=scale*c.sums[3];
@@ -600,13 +600,12 @@ public:
         backgroundPower = {};
         rejectedSpeaker = {};
         stereoDip = {};
-        count = 0;
+        count = reportedFrames = 0;
         expectedStart = 0;
         sideHistory = {};
-        tailRead = false;
     }
 
-    bool hasTail() const noexcept { return count && !tailRead; }
+    bool hasTail() const noexcept { return count > reportedFrames; }
 
     // A render endpoint may go idle mid-hop. Measure only the unreported
     // samples at the usual reference level. Do not advance the actual filters,
@@ -614,8 +613,11 @@ public:
     bool takeTail(int mode, Cues& tail) noexcept {
         tail = {};
         if (!hasTail()) return false;
-        tailRead = true;
         Analyzer copy = *this;
+        // Normalize the dip test over exactly the samples remaining after
+        // subtraction. The live count and sums still cover the whole hop.
+        copy.count -= reportedFrames;
+        reportedFrames = count;
         for (unsigned i = 0; i < channels; ++i) {
             auto& c = history[i];
             auto& residual = copy.history[i];
@@ -646,10 +648,9 @@ public:
     // Two 8 ms blocks form a sliding 16 ms window. Each input frame is consumed
     // once, so arbitrary WASAPI packet boundaries produce the same result.
     bool push(const float* samples, int mode, Cues& result) noexcept {
-        tailRead = false;
         for (unsigned i = 0; i < channels; ++i) add(history[i], samples[i]);
         if (++count < hop) return false;
-        count = 0;
+        count = reportedFrames = 0;
         measure(mode, result);
         return true;
     }
@@ -658,7 +659,6 @@ public:
     // stride is bytes per channel sample, validated by the capture format parser.
     bool consume(const unsigned char* data, unsigned frames, Encoding type, unsigned stride,
                  int mode, Cues& current, Cues& peaks) noexcept {
-        if (frames) tailRead = false;
         bool measured = false;
         while (frames) {
             const unsigned n = std::min(hop - count, frames);
@@ -674,7 +674,7 @@ public:
             frames -= n;
             count += n;
             if (count == hop) {
-                count = 0;
+                count = reportedFrames = 0;
                 measure(mode, current);
                 peaks.include(current);
                 measured = true;

@@ -163,16 +163,28 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
 #ifdef TRUONGRADAR_SCHEDULER
     // A hidden or clipped panel can make the final transfer free. Verify
     // that both destinations have a real, fully drawable client area.
-    for (auto* view : {&work.window,&work.preview}) {
-        RECT visible{},client{};
-        HWND h=view->handle();
-        HDC dc=GetDC(h);
-        require(dc!=nullptr);
-        const int clip=GetClipBox(dc,&visible);
-        ReleaseDC(h,dc);
-        require(GetClientRect(h,&client) && !IsRectEmpty(&client));
-        require(clip==SIMPLEREGION && EqualRect(&visible,&client));
-    }
+    const auto verifyPanels=[&] {
+        for (auto* view : {&work.window,&work.preview}) {
+            RECT visible{},client{};
+            HWND h=view->handle();
+            require(IsWindowVisible(h)!=FALSE);
+            HDC dc=GetDC(h);
+            require(dc!=nullptr);
+            const int clip=GetClipBox(dc,&visible);
+            ReleaseDC(h,dc);
+            require(GetClientRect(h,&client) && !IsRectEmpty(&client));
+            require(clip==SIMPLEREGION && EqualRect(&visible,&client));
+            if (auto child=GetWindow(h,GW_CHILD)) {
+                RECT layer{};
+                MapWindowPoints(h,nullptr,reinterpret_cast<POINT*>(&client),2);
+                require(IsWindowVisible(child) && GetWindowRect(child,&layer) && EqualRect(&client,&layer));
+                const auto styles=GetWindowLongPtrW(child,GWL_EXSTYLE);
+                constexpr auto expected=WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE;
+                require((styles&expected)==expected);
+            }
+        }
+    };
+    verifyPanels();
 #endif
     const int count=seconds*hz;
     std::vector<double> wall(count),gap(count);
@@ -209,6 +221,7 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
     cpu=cpuTime()-cpu;
 #ifdef TRUONGRADAR_SCHEDULER
     scheduler::end(cpu,late);
+    verifyPanels();
 #endif
     checkBounds();
     const auto mean=std::accumulate(wall.begin(),wall.end(),0.)/count;

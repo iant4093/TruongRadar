@@ -249,6 +249,44 @@ void partialTransitions() {
     std::printf("Partial stereo transitions: %u passed, including resumed packets.\n",count);
 }
 
+void repeatedIdleProbes() {
+    // Two 0.5 ms packets arrive separately within an 8 ms hop. The first
+    // still contains the old .4 tone. Averaging it into the second probe
+    // conceals the drop to .34 and makes a centered cut appear one-sided.
+    constexpr unsigned packet=hop/16;
+    for (unsigned prior : {0u,1u})
+    for (float remaining : {.34f,.102f,.4f}) {
+        Scene scene;
+        scene.profile.trail=0;
+        const auto input=[=](unsigned t,float* pair) {
+            const float wave=tone(t,2000);
+            const bool cut=t>=rate+packet;
+            pair[prior]=(cut ? remaining : .4f)*wave;
+            if (cut) pair[1-prior]=.34f*wave;
+        };
+        scene.draw(rate,input);
+        Scene uninterrupted=scene;
+        audio::Cues tail;
+        scene.packet(packet,input);
+        check(scene.analyzer.hasTail() && !scene.analyzer.takeTail(4,tail),
+              "unchanged background in the first short packet stays quiet");
+        scene.packet(packet,input);
+        const int expected=remaining==.34f ? 0 : (prior ? 7 : 3);
+        check(scene.analyzer.takeTail(4,tail) && tail.side.index==expected,
+              "the next idle probe measures only the new samples on each side");
+        check(!scene.analyzer.takeTail(4,tail),"a second probe cannot replay the same samples");
+        const auto out=scene.draw(hop-2*packet,input);
+        uninterrupted.draw(hop,input);
+        check(directions(out)==(expected ? 1u<<expected : 0u) &&
+              scene.source.level==uninterrupted.source.level &&
+              scene.source.accent==uninterrupted.source.accent &&
+              scene.source.side==uninterrupted.source.side,
+              "two probes leave the resumed full hop identical to uninterrupted input");
+        scene.packet(packet,input);
+        check(scene.analyzer.hasTail(),"the next hop starts with no previously reported frames");
+    }
+}
+
 void distinctAttackDuringFade() {
     enum class Mix { OneSide, Centered, NearCenter, WeakBand };
     for (unsigned bed : {0u,1u})
@@ -552,6 +590,7 @@ int wmain() {
     repeatedHits("Direct transitions",{0},{.04f,.07f,.12f,.16f,.20f,.25f,.26f,.27f,
                  .28f,.29f,.30f,.31f,.32f,.33f,.34f,.35f},true);
     partialTransitions();
+    repeatedIdleProbes();
     distinctAttackDuringFade();
     briefDipAndPacketGap();
     detectionBeforeAggregation();

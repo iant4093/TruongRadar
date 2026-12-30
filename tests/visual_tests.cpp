@@ -952,6 +952,26 @@ void sharedOverlayTests(HWND owner, RECT area) {
     f.mask = 3;
     record(f, opts, false);
     record(f, opts, true);
+    // While the edge bars move, the unpositioned layer can stay unchanged.
+    // Compare both its reuse on new bars and its removal against cold draws.
+    Options edge=opts;
+    edge.style=1;
+    Frame surround;
+    surround.running=surround.events=true;
+    surround.channels=8;
+    surround.mask=0x63f;
+    surround.level={.92f,.68f,.95f,.44f,.21f,0.f,.86f,.88f,.79f};
+    surround.accent.fill(.75f);
+    record(surround,edge,true);
+    surround.level[0]=0.f;
+    surround.level[5]=1.f;
+    record(surround,edge,true);
+    surround.level[8]=.24f;
+    record(surround,edge,false);
+    record(surround,edge,true);
+    surround.level[8]=0.f;
+    record(surround,edge,true);
+    record(f,opts,true);
     overlay.hide();
     record(f, opts, false); // identical key after the source bitmap was released
 

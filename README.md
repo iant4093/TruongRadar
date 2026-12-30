@@ -143,7 +143,7 @@ pwsh -File ./tests/install.ps1
 
 On an ARM64 PC, add `-Arch arm64` to each command and use the Visual Studio ARM64 tools. Packaging writes the portable ZIP and checksums to `dist/`. The x64 build also verifies a pinned Inno Setup download and builds an installer. The installer test uses an isolated folder to check startup, repair and removal.
 
-On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v1.0.0 download and check that user files survive removal.
+On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v1.0.1 download and check that user files survive removal.
 
 ### What the tests cover
 
@@ -172,8 +172,11 @@ For a heavier workload, add a final `1` after the height. This selects a 300 px 
 
 Results depend on hardware and display settings. These tests exclude live device capture, game load, desktop composition and the time until pixels appear on a monitor.
 
-To compare the native Windows runners, start **Actions → CI → Run workflow** with the benchmark option enabled. The performance CSV for each architecture includes 720 replay cases at 30 and 60 Hz with the preview open and closed. Four additional 15-second runs use the live 60 Hz clock. Two use stereo and screen edges with Clear side and New sounds. Two use 7.1 audio and center arcs with Balanced and New sounds while the overlay, companion and preview are all active. CPU percentages refer to the logical processors on that runner.
+To compare native Windows runners, open **Actions → CI → Run workflow**. Both optional tests report CPU as a percentage of the runner's total logical processor capacity.
 
-The preview and companion can reuse the overlay drawing code for small panels when Direct2D submissions are consistently slow. The benchmark reports how many panels used this path at the end of each run in `bitmap_panels`. The separate panel comparison repeats one demanding 7.1 workload with automatic selection, the original window target when available and cached bitmaps. These overrides apply only to the benchmark executable.
+- **Offscreen benchmark** includes 720 replay cases per architecture at 30 and 60 Hz with the preview open and closed. There are also 17 timed runs at 60 Hz, each lasting 15 seconds. Two use stereo screen edges with Clear side and New sounds. The remaining 15 cover every style and response with 7.1 audio, overlay, companion and preview active together. The CSV includes raw CPU time, elapsed time, frame count, time outside the blocking wait, and counts of draws over budget and frame intervals over 25 ms.
+- **Visible 7.1 test** repeats all 15 combinations on each disposable Windows desktop. It checks that the panels are fully drawable. A separate observer sums the time Windows scheduled all benchmark threads during each measured interval (`scheduled_pct`). The same row includes the ordinary process counter (`cpu_pct`). Short periodic workloads can fall between counter samples or coincide with them repeatedly, so these columns can differ. The observer receives Windows thread and context switch events in memory, discards unrelated events and saves only aggregate measurements. It is excluded from TruongRadar and the regular benchmark.
+
+The preview and companion can switch to cached bitmaps when Direct2D submissions are consistently slow. At matching sizes they reuse the same center arcs as the overlay without scaling them. Resized panels draw independently. The benchmark reports how many panels used bitmaps in `bitmap_panels`. The panel comparison repeats one 7.1 workload with automatic selection, the original window target when available and cached bitmaps. These overrides apply only to the benchmark executable.
 
 TruongRadar is licensed under the [MIT License](LICENSE).

@@ -272,8 +272,11 @@ jobs:
 
   release:
     name: Attest and publish
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
-    needs: build
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish &&
+      github.ref == 'refs/heads/main' && needs.build.result == 'success' &&
+      (!inputs.scheduled_cpu || needs.scheduler.result == 'success')
+    needs: [build, scheduler]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
