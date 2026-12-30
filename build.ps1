@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Test,[ValidateSet('x64','arm64')][string]$Arch = 'x64',[switch]$Benchmark)
+param([switch]$Test,[ValidateSet('x64','arm64')][string]$Arch = 'x64',[switch]$Benchmark,[switch]$OpenALTest)
 $ErrorActionPreference = 'Stop'
 $Arch = $Arch.ToLowerInvariant()
 $nativeArm = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64'
@@ -56,7 +56,25 @@ try {
         if (!$tests.Count) { throw 'No native tests found.' }
         foreach ($testFile in $tests) {
             $exe = Join-Path $obj ($testFile.BaseName + '.exe')
-            & cl.exe @flags $testFile.FullName @shared "/Fe$exe" /link /MANIFEST:EMBED /MANIFESTINPUT:assets\app.manifest @link
+            $extra = @()
+            if ($testFile.Name -eq 'spatial_tests.cpp' -and $OpenALTest) {
+                if ($Arch -ne 'x64') { throw 'The pinned OpenAL Soft SDK targets x64.' }
+                # This dependency is confined to its own test executable.
+                # Never install a driver or include the DLL in dist.
+                $dir = (New-Item -ItemType Directory -Force -Path "$obj\spatial").FullName
+                $archive = Join-Path $dir 'openal-soft-1.25.2-bin.zip'
+                $url = 'https://github.com/kcat/openal-soft/releases/download/1.25.2/openal-soft-1.25.2-bin.zip'
+                Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 2
+                if ((Get-FileHash -LiteralPath $archive).Hash -ne '67a0c4b800bd860c93c04f38caf8cbe4875f9c84700ac430efc451f70e265434') {
+                    throw 'OpenAL Soft archive SHA-256 mismatch.'
+                }
+                Expand-Archive -LiteralPath $archive -DestinationPath $dir -Force
+                $sdk = Join-Path $dir 'openal-soft-1.25.2-bin'
+                Copy-Item -LiteralPath "$sdk\bin\Win64\soft_oal.dll" -Destination "$dir\OpenAL32.dll" -Force
+                $exe = Join-Path $dir 'spatial_tests.exe'
+                $extra = @('/DTRUONGRADAR_OPENAL',"/I$sdk\include","$sdk\libs\Win64\OpenAL32.lib")
+            }
+            & cl.exe @flags @extra $testFile.FullName @shared "/Fe$exe" /link /MANIFEST:EMBED /MANIFESTINPUT:assets\app.manifest @link
             if ($LASTEXITCODE) { throw "Build failed for $exe" }
             # A modal Windows error or blocked message loop should identify
             # the failing suite without exhausting the entire build timeout.

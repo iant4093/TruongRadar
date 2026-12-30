@@ -65,7 +65,7 @@ jobs:
             throw "Expected a native Windows $env:TARGET_ARCH runner."
           }
           $env:TRUONGRADAR_SNAPSHOT_DIR = (New-Item -ItemType Directory -Force -Path build/overlay-samples).FullName
-          ./build.ps1 -Arch $env:TARGET_ARCH -Test
+          ./build.ps1 -Arch $env:TARGET_ARCH -Test -OpenALTest:($env:TARGET_ARCH -eq 'x64')
           Add-Type -AssemblyName System.Drawing
           foreach ($sample in 'arcs','edges','mini','surround') {
             $file = Join-Path $env:TRUONGRADAR_SNAPSHOT_DIR "event-$sample"

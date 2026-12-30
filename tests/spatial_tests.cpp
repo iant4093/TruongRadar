@@ -1,0 +1,170 @@
+// Drive two independent spatial mixers from emitter coordinates. All PCM is
+// generated and consumed in memory. No audio endpoint, game, or mic is used.
+#include "analysis.h"
+#include "signal.h"
+#include <x3daudio.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <numbers>
+#include <vector>
+#pragma comment(lib, "xaudio2.lib")
+
+#ifdef TRUONGRADAR_OPENAL
+#define AL_ALEXT_PROTOTYPES
+#include <AL/al.h>
+#include <AL/alc.h>
+#include <AL/alext.h>
+#endif
+
+namespace {
+using namespace radar;
+void check(bool ok, const char* why) {
+    if (!ok) { std::fprintf(stderr, "Spatial test failed: %s\n",why); std::exit(1); }
+}
+constexpr unsigned rate=48000, frames=rate/5;
+using Samples=std::vector<float>;
+Samples hit(unsigned phase) {
+    Samples samples(frames);
+    unsigned state=phase+7;
+    const unsigned start=rate/20+phase;
+    for (unsigned i=start;i<start+rate/20;++i) {
+        state=1664525u*state+1013904223u;
+        samples[i]=.35f*(static_cast<float>(state>>8)/8388608.f-1.f)*std::exp(-.0014f*(i-start));
+    }
+    return samples;
+}
+
+struct DirectXMix {
+    X3DAUDIO_HANDLE instance{};
+    explicit DirectXMix(unsigned mask) {
+        check(SUCCEEDED(X3DAudioInitialize(mask,X3DAUDIO_SPEED_OF_SOUND,instance)),"X3DAudio init");
+    }
+    Samples render(const Samples& mono,unsigned n,float x,float z) const {
+        X3DAUDIO_LISTENER listener{};
+        listener.OrientFront={0,0,1};
+        listener.OrientTop={0,1,0};
+        X3DAUDIO_EMITTER source{};
+        source.OrientFront={0,0,1};
+        source.OrientTop={0,1,0};
+        source.Position={x,0,z};
+        source.ChannelCount=1;
+        source.CurveDistanceScaler=1;
+        source.DopplerScaler=1;
+        float gains[8]{};
+        X3DAUDIO_DSP_SETTINGS settings{};
+        settings.SrcChannelCount=1;
+        settings.DstChannelCount=n;
+        settings.pMatrixCoefficients=gains;
+        X3DAudioCalculate(instance,&listener,&source,X3DAUDIO_CALCULATE_MATRIX,&settings);
+        Samples mix(frames*n);
+        for (unsigned i=0;i<frames;++i)
+            for (unsigned j=0;j<n;++j) mix[i*n+j]=mono[i]*gains[j];
+        return mix;
+    }
+};
+
+#ifdef TRUONGRADAR_OPENAL
+struct OpenALMix {
+    ALCdevice* device=alcLoopbackOpenDeviceSOFT(nullptr);
+    ALCcontext* context{};
+    explicit OpenALMix(unsigned mask) {
+        check(device!=nullptr,"OpenAL loopback");
+        const ALCint options[]{ALC_FORMAT_CHANNELS_SOFT,mask==3?ALC_STEREO_SOFT:ALC_7POINT1_SOFT,
+            ALC_FORMAT_TYPE_SOFT,ALC_FLOAT_SOFT,ALC_FREQUENCY,rate,ALC_HRTF_SOFT,ALC_FALSE,0};
+        context=alcCreateContext(device,options);
+        check(context && alcMakeContextCurrent(context),"OpenAL mix format");
+    }
+    ~OpenALMix() {
+        alcMakeContextCurrent(nullptr);
+        alcDestroyContext(context);
+        alcCloseDevice(device);
+    }
+    Samples render(const Samples& mono,unsigned n,float x,float z) const {
+        ALuint buffer{}, source{};
+        alGenBuffers(1,&buffer);
+        alBufferData(buffer,AL_FORMAT_MONO_FLOAT32,mono.data(),frames*sizeof(float),rate);
+        alGenSources(1,&source);
+        alSourcei(source,AL_BUFFER,static_cast<ALint>(buffer));
+        alSource3f(source,AL_POSITION,x,0,-z); // OpenAL's forward direction is -Z.
+        alSourcePlay(source);
+        Samples mix(frames*n);
+        alcRenderSamplesSOFT(device,mix.data(),frames);
+        alDeleteSources(1,&source);
+        alDeleteBuffers(1,&buffer);
+        check(alGetError()==AL_NO_ERROR && alcGetError(device)==ALC_NO_ERROR,"OpenAL render");
+        return mix;
+    }
+};
+#endif
+
+// Use off-grid packet boundaries, independent of analysis and refresh clocks.
+unsigned read(const Samples& pcm,unsigned n,unsigned mask,unsigned hz) {
+    audio::Analyzer detector(rate,n,mask);
+    audio::CueBuffer queue;
+    Envelope envelope;
+    Profile p;
+    p.mode=4; p.coverage=n==2?0:1; p.application=false;
+    Frame f;
+    f.channels=n; f.mask=mask; f.running=true;
+    unsigned seen=0, pos=0;
+    for (unsigned end=rate/hz;end<=frames;end+=rate/hz) {
+        while (pos<end) {
+            const auto count=std::min(end-pos,241u);
+            audio::Cues current,peaks;
+            const auto* bytes=reinterpret_cast<const unsigned char*>(pcm.data()+pos*n);
+            pos+=count;
+            if (detector.consume(bytes,count,audio::Encoding::F32,sizeof(float),4,current,peaks))
+                queue.append(current,peaks,1000+pos*1000/rate);
+        }
+        const auto now=1000+end*1000/rate;
+        const auto cues=queue.take(now);
+        f.level=cues.level; f.accent=cues.accent; f.side=cues.side;
+        const auto visible=envelope.update(f,p,now);
+        for (unsigned i=0;i<9;++i)
+            if (visible.level[i]>.004f) seen|=1u<<i;
+    }
+    return seen;
+}
+
+template<class Mixer>
+void exercise(const char* name) {
+    unsigned passed=0, total=0;
+    for (const unsigned n : {2u,8u}) {
+        const unsigned mask=n==2?3u:0x63fu;
+        Mixer mixer(mask);
+        for (const int degrees : {-135,-90,-45,0,45,90,135,180}) {
+            // Stereo cannot separate front from rear. A source directly
+            // behind lies between two rear speakers on the 7.1 ring.
+            const unsigned expected=n==2 ? (degrees==0 || degrees==180 ? 0 : 1u<<(degrees<0?7:3)) :
+                degrees==180 ? (1u<<4)|(1u<<6) : 1u<<((degrees/45+9)%8);
+            const float angle=degrees*std::numbers::pi_v<float>/180;
+            for (unsigned phase : {0u,97u,203u,377u}) {
+                const auto pcm=mixer.render(hit(phase),n,std::sin(angle),std::cos(angle));
+                check(std::any_of(pcm.begin(),pcm.end(),[](float x){return std::abs(x)>.01f;}),"audible mix");
+                for (unsigned hz : {30u,60u}) {
+                    const auto seen=read(pcm,n,mask,hz);
+                    ++total;
+                    // Adjacent speakers may also receive the same hit. The
+                    // intended sector must appear, with no opposite sector.
+                    const unsigned opposite=((expected<<4)|(expected>>4))&255;
+                    if (n==2 ? seen==expected : (seen&expected)==expected && !(seen&opposite)) ++passed;
+                    else std::printf("%s %uch %d degrees phase %u %uHz expected %x saw %x\n",
+                                     name,n,degrees,phase,hz,expected,seen);
+                }
+            }
+        }
+    }
+    std::printf("Spatial mixer %s: %u/%u positions and frame phases passed\n",name,passed,total);
+    std::fflush(stdout);
+    check(passed==total,"spatial matrix to visible sectors");
+}
+}
+
+int wmain() {
+    exercise<DirectXMix>("X3DAudio");
+#ifdef TRUONGRADAR_OPENAL
+    exercise<OpenALMix>("OpenAL Soft");
+#endif
+    return 0;
+}
