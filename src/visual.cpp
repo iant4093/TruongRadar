@@ -675,13 +675,65 @@ struct OverlayCanvas {
             const float full = std::sqrt(std::max(0.f, inner * inner - dy * dy));
             const int begin = std::clamp(int(std::ceil(x0 - full)), l, r);
             const int end = std::clamp(int(std::floor(x1 + full)) + 1, begin, r);
-            auto tip = [&](int x) {
+            auto shade = [&](int x) {
                 const float d = std::max(0.f, std::max(x0 - x, x - x1));
-                block(x, 1, pack(color, unit(outer - std::sqrt(d * d + dy * dy))));
+                return pack(color, unit(outer - std::sqrt(d * d + dy * dy)));
             };
-            for (int x = l; x < begin; ++x) tip(x);
+#if defined(_XM_SSE_INTRINSICS_) || defined(_XM_ARM_NEON_INTRINSICS_)
+            // A vertical bar repeats the same four colors down every row,
+            // including fractional coverage on the two outside columns.
+            // Broadcast their blend factors once per group. Zero coverage
+            // in the last group leaves adjacent pixels exactly unchanged.
+            if (bottom-y >= 4 && x0 == x1 && w >= 4) {
+                const DWORD solid = pack(color);
+                for (int base = l; base < r; base += 4) {
+                    const int start = std::min(base, w - 4);
+                    DWORD paint[4], inverse[4];
+                    for (int lane = 0; lane < 4; ++lane) {
+                        const int x = start + lane;
+                        paint[lane] = x < base || x >= r ? 0 :
+                            x >= begin && x < end ? solid : shade(x);
+                        inverse[lane] = (255u - (paint[lane] >> 24)) * 0x01010101u;
+                    }
+#if defined(_XM_SSE_INTRINSICS_)
+                    const auto src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(paint));
+                    const auto inv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(inverse));
+                    const auto lo = _mm_unpacklo_epi8(inv, _mm_setzero_si128());
+                    const auto hi = _mm_unpackhi_epi8(inv, _mm_setzero_si128());
+                    const auto scale = [](__m128i words, __m128i factors) {
+                        const auto m = _mm_add_epi16(_mm_mullo_epi16(words, factors), _mm_set1_epi16(128));
+                        return _mm_srli_epi16(_mm_add_epi16(m, _mm_srli_epi16(m, 8)), 8);
+                    };
+                    for (int row = y; row <= bottom; ++row) {
+                        auto* out = reinterpret_cast<__m128i*>(pixels + row * w + start);
+                        const auto dst = _mm_loadu_si128(out);
+                        const auto a0 = scale(_mm_unpacklo_epi8(dst, _mm_setzero_si128()), lo);
+                        const auto a1 = scale(_mm_unpackhi_epi8(dst, _mm_setzero_si128()), hi);
+                        _mm_storeu_si128(out, _mm_add_epi8(src, _mm_packus_epi16(a0, a1)));
+                    }
+#else
+                    const auto src = vld1q_u8(reinterpret_cast<const unsigned char*>(paint));
+                    const auto inv = vld1q_u8(reinterpret_cast<const unsigned char*>(inverse));
+                    const auto scale = [](uint8x8_t bytes, uint8x8_t factors) {
+                        const auto m = vaddq_u16(vmull_u8(bytes, factors), vdupq_n_u16(128));
+                        return vshrn_n_u16(vaddq_u16(m, vshrq_n_u16(m, 8)), 8);
+                    };
+                    for (int row = y; row <= bottom; ++row) {
+                        auto* out = reinterpret_cast<unsigned char*>(pixels + row * w + start);
+                        const auto dst = vld1q_u8(out);
+                        const auto a0 = scale(vget_low_u8(dst), vget_low_u8(inv));
+                        const auto a1 = scale(vget_high_u8(dst), vget_high_u8(inv));
+                        vst1q_u8(out, vaddq_u8(src, vcombine_u8(a0, a1)));
+                    }
+#endif
+                }
+                y = bottom;
+                continue;
+            }
+#endif
+            for (int x = l; x < begin; ++x) block(x, 1, shade(x));
             block(begin, end - begin, pack(color, unit(outer - dy)));
-            for (int x = end; x < r; ++x) tip(x);
+            for (int x = end; x < r; ++x) block(x, 1, shade(x));
             y = bottom;
         }
     }
@@ -697,8 +749,57 @@ struct OverlayCanvas {
         const int right = std::min(w - 1, int(std::floor(std::max(ax, ax + vx) + outer)));
         const int top = std::max(0, int(std::ceil(std::min(ay, ay + vy) - outer)));
         const int bottom = std::min(h - 1, int(std::floor(std::max(ay, ay + vy) + outer)));
-        const float inv = 1.f / (vx * vx + vy * vy);
+        if (left > right || top > bottom || color.a <= 0) return;
         const DWORD solid = pack(color);
+        // Chevron geometry is fixed even while its opacity changes. Cache
+        // fully covered runs and the exact fractional coverage of the rim.
+        // Offsets are local to this stride and clipped rectangle, never
+        // pointers into a previous window or pixels from a previous frame.
+        struct Key {
+            float ax, ay, vx, vy, outer;
+            int left, right, top, bottom, stride;
+            bool operator==(const Key&) const = default;
+        };
+        struct Stamp {
+            struct Run { int offset, length; };
+            struct Edge { int offset; float alpha; };
+            Key key;
+            unsigned runs, edges;
+            Run body[32];
+            Edge rim[128];
+        };
+        Stamp* stamp = nullptr;
+        if (right - left < 24 && bottom - top < 24) {
+            // At most 256 small stamps per drawing thread. Two possible
+            // slots per key let the overlay, window and preview coexist.
+            static thread_local std::array<std::unique_ptr<Stamp>, 256> slots;
+            const Key key{ax, ay, vx, vy, outer, left, right, top, bottom, w};
+            const unsigned hash = (std::bit_cast<unsigned>(ax) * 31u +
+                                   std::bit_cast<unsigned>(ay) * 13u +
+                                   std::bit_cast<unsigned>(outer) + 47u * w +
+                                   97u * left + 179u * top) * 2654435761u;
+            auto& primary = slots[hash >> 24];
+            auto& secondary = slots[(hash >> 16) & 255];
+            auto& slot = primary && !(primary->key == key) &&
+                (!secondary || secondary->key == key) ? secondary : primary;
+            if (slot && slot->key == key) {
+                for (unsigned i = 0; i < slot->runs; ++i) {
+                    const auto run = slot->body[i];
+                    span(pixels + run.offset, run.length, solid);
+                }
+                for (unsigned i = 0; i < slot->edges; ++i) {
+                    const auto edge = slot->rim[i];
+                    span(pixels + edge.offset, 1, pack(color, edge.alpha));
+                }
+                return;
+            }
+            if (!slot) slot.reset(new (std::nothrow) Stamp);
+            if ((stamp = slot.get()) != nullptr) {
+                stamp->key = key;
+                stamp->runs = stamp->edges = 0;
+            }
+        }
+        const float inv = 1.f / (vx * vx + vy * vy);
         for (int y = top; y <= bottom; ++y) {
             for (int x = left; x <= right; ++x) {
                 const float u = std::clamp(((x - ax) * vx + (y - ay) * vy) * inv, 0.f, 1.f);
@@ -706,7 +807,26 @@ struct OverlayCanvas {
                 const float square = dx * dx + dy * dy;
                 if (square >= outer * outer) continue;
                 const float alpha = outer - std::sqrt(square);
-                span(pixels + y * w + x, 1, alpha >= 1.f ? solid : pack(color, alpha));
+                const int offset = y * w + x;
+                span(pixels + offset, 1, alpha >= 1.f ? solid : pack(color, alpha));
+                if (!stamp) continue;
+                if (alpha >= 1.f) {
+                    if (stamp->runs) {
+                        auto& last = stamp->body[stamp->runs - 1];
+                        if (last.offset + last.length == offset) { ++last.length; continue; }
+                    }
+                    if (stamp->runs < std::size(stamp->body)) {
+                        stamp->body[stamp->runs++] = {offset, 1};
+                        continue;
+                    }
+                } else if (stamp->edges < std::size(stamp->rim)) {
+                    stamp->rim[stamp->edges++] = {offset, alpha};
+                    continue;
+                }
+                // An atypical shape that exceeds either capacity continues
+                // down the ordinary rasterizer. Never reuse a partial stamp.
+                stamp->key.stride = 0;
+                stamp = nullptr;
             }
         }
     }
@@ -721,32 +841,108 @@ struct OverlayCanvas {
         const DWORD fill = pack(color);
         const int first = std::max(0, int(std::ceil(cy - maxD)));
         const int last = std::min(h - 1, int(std::floor(cy + maxD)));
-        for (int y = first; y <= last; ++y) {
+        if (first > last) return;
+        // Integer and half-pixel centers map the pixel grid onto itself.
+        // Share coverage across quadrants, blending each destination against
+        // its own backdrop. Clipping or asymmetric rounding can disqualify
+        // either reflection independently.
+        const bool reflectY = first + last == 2.f * cy;
+        const int stop = reflectY ? (first + last) / 2 : last;
+        const int mid = int(std::ceil(cx));
+        const int flip = int(2.f * cx);
+        const bool reflectX = flip == 2.f * cx;
+        for (int y = first; y <= stop; ++y) {
             const float dy = cy - y;
             const float farX = std::sqrt(std::max(0.f, maxD * maxD - dy * dy));
             const float nearX = std::sqrt(std::max(0.f, minD * minD - dy * dy));
-            auto band = [&](int begin, int end) {
+            DWORD* row = pixels + y * w;
+            DWORD* other = reflectY && y * 2 < first + last ? pixels + (first + last - y) * w : nullptr;
+            auto band = [&](int l, int r, bool mirror) {
                 // On each half of a row the distance from the center is
                 // monotonic. Only the two fringes need individual coverage.
-                int l = std::max(0, begin), r = std::min(w, end);
-                DWORD* row = pixels + y * w;
                 const auto fringe = [&](int x) {
                     const float dx = cx - x;
                     const float d = std::abs(std::sqrt(dx * dx + dy * dy) - radius);
                     if (outer - d >= 1.f) return false;
-                    span(row + x, 1, pack(color, unit(outer - d)));
+                    const DWORD src = pack(color, unit(outer - d));
+                    const auto paint = [&](int col) {
+                        row[col] = blendPixel(row[col], src);
+                        if (other) other[col] = blendPixel(other[col], src);
+                    };
+                    paint(x);
+                    if (mirror) paint(flip - x);
                     return true;
                 };
                 while (l < r && fringe(l)) ++l;
                 while (l < r && fringe(r - 1)) --r;
-                if (l < r) span(row + l, r - l, fill);
+                if (l == r) return;
+                const auto solid = [&](int x) {
+                    span(row + x, r - l, fill);
+                    if (other) span(other + x, r - l, fill);
+                };
+                solid(l);
+                if (mirror) solid(flip + 1 - r);
             };
-            const int mid = int(std::ceil(cx));
-            band(int(std::ceil(cx - farX)), std::min(mid, int(std::floor(cx - nearX)) + 1));
-            band(std::max(mid, int(std::ceil(cx + nearX))), int(std::floor(cx + farX)) + 1);
+            const int left = std::max(0, int(std::ceil(cx - farX)));
+            const int leftEnd = std::min({w, mid, int(std::floor(cx - nearX)) + 1});
+            const int right = std::max({0, mid, int(std::ceil(cx + nearX))});
+            const int rightEnd = std::min(w, int(std::floor(cx + farX)) + 1);
+            const bool mirror = reflectX && left + rightEnd == flip + 1 && leftEnd + right == flip + 1;
+            if (!mirror && left < leftEnd) band(left, leftEnd, false);
+            if (right < rightEnd) band(right, rightEnd, mirror);
         }
     }
 };
+
+// The four samples need not be adjacent in memory. Each lane contains
+// one complete BGRA pixel. Keep stroke compositing in registers, using
+// the same integer rounding as blendPixel at every layer.
+namespace strokes {
+using namespace DirectX;
+#if defined(_XM_SSE_INTRINSICS_)
+using Pixels=__m128i;
+inline Pixels pack(Color c, FXMVECTOR cover) noexcept {
+    const auto a=_mm_mul_ps(_mm_mul_ps(_mm_set1_ps(c.a),cover),_mm_set1_ps(255.f));
+    const auto byte=[](__m128 v){return _mm_cvttps_epi32(_mm_add_ps(v,_mm_set1_ps(.5f)));};
+    const auto b=byte(_mm_mul_ps(a,_mm_set1_ps(c.b)));
+    const auto g=byte(_mm_mul_ps(a,_mm_set1_ps(c.g)));
+    const auto r=byte(_mm_mul_ps(a,_mm_set1_ps(c.r)));
+    return _mm_or_si128(_mm_or_si128(b,_mm_slli_epi32(g,8)),
+                        _mm_or_si128(_mm_slli_epi32(r,16),_mm_slli_epi32(byte(a),24)));
+}
+inline Pixels over(Pixels dst,Pixels src) noexcept {
+    const auto inv=_mm_sub_epi32(_mm_set1_epi32(255),_mm_srli_epi32(src,24));
+    const auto factor=_mm_or_si128(inv,_mm_slli_epi32(inv,16));
+    const auto scale=[factor](Pixels v){
+        const auto t=_mm_add_epi16(_mm_mullo_epi16(v,factor),_mm_set1_epi16(128));
+        return _mm_srli_epi16(_mm_add_epi16(t,_mm_srli_epi16(t,8)),8);
+    };
+    const auto rb=scale(_mm_and_si128(dst,_mm_set1_epi16(255)));
+    const auto ga=scale(_mm_srli_epi16(dst,8));
+    return _mm_add_epi8(src,_mm_or_si128(rb,_mm_slli_epi16(ga,8)));
+}
+#elif defined(_XM_ARM_NEON_INTRINSICS_)
+using Pixels=uint32x4_t;
+inline Pixels pack(Color c,FXMVECTOR cover) noexcept {
+    const auto a=vmulq_n_f32(vmulq_n_f32(cover,c.a),255.f);
+    const auto byte=[](float32x4_t v){return vcvtq_u32_f32(vaddq_f32(v,vdupq_n_f32(.5f)));};
+    const auto b=byte(vmulq_n_f32(a,c.b)), g=byte(vmulq_n_f32(a,c.g)), r=byte(vmulq_n_f32(a,c.r));
+    return vorrq_u32(vorrq_u32(b,vshlq_n_u32(g,8)),vorrq_u32(vshlq_n_u32(r,16),vshlq_n_u32(byte(a),24)));
+}
+inline Pixels over(Pixels dst,Pixels src) noexcept {
+    const auto inv=vsubq_u32(vdupq_n_u32(255),vshrq_n_u32(src,24));
+    const auto factor=vreinterpretq_u16_u32(vorrq_u32(inv,vshlq_n_u32(inv,16)));
+    const auto scale=[factor](uint16x8_t v){
+        const auto t=vmlaq_u16(vdupq_n_u16(128),v,factor);
+        return vshrq_n_u16(vaddq_u16(t,vshrq_n_u16(t,8)),8);
+    };
+    const auto d=vreinterpretq_u16_u32(dst);
+    const auto rb=scale(vandq_u16(d,vdupq_n_u16(255)));
+    const auto ga=scale(vshrq_n_u16(d,8));
+    return vaddq_u32(src,vreinterpretq_u32_u16(vorrq_u16(rb,vshlq_n_u16(ga,8))));
+}
+#endif
+} // namespace strokes
 
 void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, const Cue& q) {
     const float cx = box.center.x - cv.origin.x - .5f;
@@ -760,13 +956,13 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
     // less than 45 degrees. Both ends and the midpoint bound the arc.
     const float nx = std::sin(angle), ny = -std::cos(angle);
     const float tx = std::cos(half), ty = std::sin(half);
-    const Point p{cx + nx * radius, cy + ny * radius};
+    const Point apex{cx + nx * radius, cy + ny * radius};
     const Point a = radial({cx, cy}, angle - half, radius);
     const Point b = radial({cx, cy}, angle + half, radius);
-    const int l = std::max(0, int(std::ceil(std::min({a.x, p.x, b.x}) - pad)));
-    const int r = std::min(cv.w - 1, int(std::floor(std::max({a.x, p.x, b.x}) + pad)));
-    const int top = std::max(0, int(std::ceil(std::min({a.y, p.y, b.y}) - pad)));
-    const int bottom = std::min(cv.h - 1, int(std::floor(std::max({a.y, p.y, b.y}) + pad)));
+    const int l = std::max(0, int(std::ceil(std::min({a.x, apex.x, b.x}) - pad)));
+    const int r = std::min(cv.w - 1, int(std::floor(std::max({a.x, apex.x, b.x}) + pad)));
+    const int top = std::max(0, int(std::ceil(std::min({a.y, apex.y, b.y}) - pad)));
+    const int bottom = std::min(cv.h - 1, int(std::floor(std::max({a.y, apex.y, b.y}) + pad)));
     const DWORD glow = cv.pack(q.glow), keyline = cv.pack(q.keyline);
     const DWORD highlight = cv.pack(q.highlight), fill = cv.pack(q.fill);
     const float taper = 3.28f * width / (radius * half);
@@ -820,11 +1016,33 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
             const auto delta=XMVectorMultiply(widthV,XMVectorSubtract(g_XMOne,term));
             const auto error=XMVectorSet(p[0].error,p[1].error,p[2].error,p[3].error);
             const auto scale=XMVectorSqrt(XMVectorAdd(g_XMOne,XMVectorMultiply(slope,slope)));
-            float values[4];
             const auto distances=XMVectorDivide(XMVectorSubtract(error,delta),scale);
+#if defined(_XM_SSE_INTRINSICS_) || defined(_XM_ARM_NEON_INTRINSICS_)
+            const auto square=XMVectorSet(p[0].d2,p[1].d2,p[2].d2,p[3].d2);
+            const auto inside=XMVectorAndInt(XMVectorGreaterOrEqual(square,XMVectorReplicate(lo)),
+                                             XMVectorLessOrEqual(square,XMVectorReplicate(hi)));
+            const auto d=XMVectorSelect(XMVectorReplicate(reach),distances,inside);
+            const auto boundary=XMVectorAbs(d);
+            DWORD values[4]={cv.pixels[p[0].offset],cv.pixels[p[1].offset],
+                             cv.pixels[p[2].offset],cv.pixels[p[3].offset]};
+            strokes::Pixels dst;
+            std::memcpy(&dst,values,sizeof dst);
+            const auto layer=[&](Color color,float thresholdV,FXMVECTOR distance) {
+                const auto cover=XMVectorSaturate(XMVectorSubtract(XMVectorReplicate(thresholdV),distance));
+                dst=strokes::over(dst,strokes::pack(color,cover));
+            };
+            layer(q.glow,reach,boundary);
+            if(q.emphasize) layer(q.highlight,1.75f*q.outline+.5f,boundary);
+            if(q.contrast) layer(q.keyline,q.outline+.5f,boundary);
+            layer(q.fill,.5f,d);
+            std::memcpy(values,&dst,sizeof values);
+            for(unsigned k=0;k<4;++k) cv.pixels[p[k].offset]=values[k];
+#else
+            float values[4];
             std::memcpy(values,&distances,sizeof values);
             for (unsigned k=0;k<4;++k)
                 if (p[k].d2>=lo && p[k].d2<=hi) shade(p[k].offset,values[k]);
+#endif
         }
         for (;i<last;++i) {
             const auto& p=data[i];
