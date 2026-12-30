@@ -143,12 +143,14 @@ pwsh -File ./tests/install.ps1
 
 On an ARM64 PC, add `-Arch arm64` to each command and use the Visual Studio ARM64 tools. Packaging writes the portable ZIP and checksums to `dist/`. The x64 build also verifies a pinned Inno Setup download and builds an installer. The installer test uses an isolated folder to check startup, repair and removal.
 
-On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v0.3.0-rc.4 download and check that user files survive removal.
+On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v1.0.0 download and check that user files survive removal.
 
 ### What the tests cover
 
 - The spatial tests render isolated sounds at known directions using [Microsoft X3DAudio](https://learn.microsoft.com/en-us/windows/win32/api/x3daudio/nf-x3daudio-x3daudiocalculate). The x64 CI job also uses [OpenAL Soft loopback](https://openal-soft.org/openal-extensions/SOFT_loopback.txt). To include that test locally, run `./build.ps1 -Test -OpenALTest` on x64. The build checks the downloaded SDK against a pinned SHA-256 digest. The app ships without this dependency.
 - Synthetic encounters use independently timed audio packets and redraws, with stereo and surround fixtures. The tests distinguish isolated hits from overlapping sounds and include quiet periods, restarts, stale packets and near-center controls.
+- Short stereo transitions check that a loud effect fading on one side cannot make the next centered sound appear to come from the other side. Separate cases check true reversals, short final packets and resumed streams.
+- The rendering tests compare 576 moving frames pixel by pixel with fresh redraws across all three styles, including odd preview sizes and large cues.
 - The hosted Windows tests launch the extracted ZIP, visit all five pages, start and cancel a game wait, exercise both demo displays and check profile persistence after restarting. These checks do not measure live game FPS, physical speaker placement or audio-to-display latency.
 
 ### Measure performance
@@ -170,7 +172,7 @@ For a heavier workload, add a final `1` after the height. This selects a 300 px 
 
 Results depend on hardware and display settings. These tests exclude live device capture, game load, desktop composition and the time until pixels appear on a monitor.
 
-To compare the native Windows runners, start **Actions → CI → Run workflow** with the benchmark option enabled. The performance CSV for each architecture includes 720 replay cases at 30 and 60 Hz, with and without the preview, plus a 15-second paced run each for Clear side and New sounds using stereo and screen edges. CPU percentages refer to the logical processors on that runner.
+To compare the native Windows runners, start **Actions → CI → Run workflow** with the benchmark option enabled. The performance CSV for each architecture includes 720 replay cases at 30 and 60 Hz with the preview open and closed. Four additional 15-second runs use the live 60 Hz clock. Two use stereo and screen edges with Clear side and New sounds. Two use 7.1 audio and center arcs with Balanced and New sounds while the overlay, companion and preview are all active. CPU percentages refer to the logical processors on that runner.
 
 The preview and companion can reuse the overlay drawing code for small panels when Direct2D submissions are consistently slow. The benchmark reports how many panels used this path at the end of each run in `bitmap_panels`. The separate panel comparison repeats one demanding 7.1 workload with automatic selection, the original window target when available and cached bitmaps. These overrides apply only to the benchmark executable.
 

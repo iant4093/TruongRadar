@@ -88,15 +88,15 @@ try {
         if ($TestUpgrade) {
             # This known release supports /UNREGISTERED. Never run an
             # arbitrary historical installer on the developer's account.
-            $previous = Join-Path $sandbox 'TruongRadar-0.3.0-rc.4.exe'
-            $url = 'https://github.com/iant4093/TruongRadar/releases/download/v0.3.0-rc.4/TruongRadar-Windows-Setup.exe'
+            $previous = Join-Path $sandbox 'TruongRadar-1.0.0.exe'
+            $url = 'https://github.com/iant4093/TruongRadar/releases/download/v1.0.0/TruongRadar-Windows-Setup.exe'
             Invoke-WebRequest -Uri $url -OutFile $previous -MaximumRetryCount 2
-            if ((Get-FileHash -LiteralPath $previous).Hash -ne '756d241cd6e941e1e6defaa66679f4609a8792896ddc4aec0e14fbad009f49d6') {
+            if ((Get-FileHash -LiteralPath $previous).Hash -ne 'db6f0d93aaada14385d77885a14a1752d17e5bc9b8c839687fc52bce228ae09d') {
                 throw 'Previous installer SHA-256 mismatch.'
             }
             Invoke-SetupProcess $previous $options
             $old = Get-Item -LiteralPath (Join-Path $install 'TruongRadar.exe')
-            if ($old.VersionInfo.ProductVersion -cne '0.3.0-rc.4') { throw 'Unexpected starting version.' }
+            if ($old.VersionInfo.ProductVersion -cne '1.0.0') { throw 'Unexpected starting version.' }
             Set-Content -LiteralPath $personalFile -Value 'Preserve this file'
         }
         Invoke-SetupProcess $setup $options
@@ -119,7 +119,7 @@ try {
             @(Get-ChildItem -LiteralPath $install -Force).Count -ne 1) {
             throw 'Expected only the user-owned file after uninstall.'
         }
-        Write-Host 'Verified in-place upgrade from 0.3.0-rc.4 and preservation of user files.'
+        Write-Host 'Verified in-place upgrade from 1.0.0 and preservation of user files.'
     } elseif (Test-Path -LiteralPath $install) { throw 'Uninstall left files behind.' }
     Write-Host 'Verified checksums, ZIP startup, isolated install, startup, repair and removal.'
 } finally {
