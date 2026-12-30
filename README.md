@@ -35,16 +35,16 @@ These examples come from the Windows overlay renderer. The top row shows the sam
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/1-radar.webp" alt="Radar controls with a preview of curved sound cues"><p align="center"><sub><b>Center arcs</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/2-edges.webp" alt="Sound indicators along the edges of the preview"><p align="center"><sub><b>Screen edges</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/1-radar.png" alt="Radar controls with a preview of curved sound cues"><p align="center"><sub><b>Center arcs</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/2-edges.png" alt="Sound indicators along the edges of the preview"><p align="center"><sub><b>Screen edges</b></sub></p></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/3-mini.webp" alt="Compact circular radar preview"><p align="center"><sub><b>Mini radar</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/4-source.webp" alt="Audio source and direction controls"><p align="center"><sub><b>Audio source</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/3-mini.png" alt="Compact circular radar preview"><p align="center"><sub><b>Mini radar</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/4-source.png" alt="Audio source and direction controls"><p align="center"><sub><b>Audio source</b></sub></p></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/5-guide.webp" alt="Steps to check surround output and compare it with a familiar scene"><p align="center"><sub><b>Surround setup</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/6-settings.webp" alt="Settings for shortcuts, appearance and startup"><p align="center"><sub><b>Settings</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/5-guide.png" alt="Steps to check surround output and compare it with a familiar scene"><p align="center"><sub><b>Surround setup</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/6-settings.png" alt="Settings for shortcuts, appearance and startup"><p align="center"><sub><b>Settings</b></sub></p></td>
   </tr>
 </table>
 
@@ -72,9 +72,11 @@ On x64, run the installer for your Windows account. On either architecture, extr
 
 **Next session.** Select your saved profile and press **Start radar** even if the game is closed. While waiting, the app checks for an audio session matching the saved executable path. It captures no audio and keeps both displays hidden. One matching process starts the radar. If several copies are running, select the one you want under **Listen to**. **Cancel wait** and the pause shortcut cancel the search. Closing the game returns the radar to paused.
 
+**Adding another game.** Choose **Profiles → New** before selecting a different game under **Listen to**. Otherwise the new selection replaces the source in your current profile.
+
 **Per-app capture is stereo.** A longer arc or bar means stronger audio on that side. Equal sides can mean centered speech or several sounds at once. The radar cannot identify footsteps, distance, elevation or player positions.
 
-**Optional surround check.** On **Audio source**, select an **All apps** output and **Check output channels**. Pause other audio and set a comfortable volume. Only **Play test sounds** starts the tones. Read the results on screen or stop at any time. A passing check describes the Windows output. The game must also send separate channels for **Speaker map** to show useful front and rear cues.
+**Optional surround check.** On **Audio source**, select an **All apps** output and **Check output channels**. Pause other audio and set a comfortable volume. Only **Play test sounds** starts the tones. Read the results on screen or stop at any time. A passing check describes the Windows output. If the game also sends separate surround channels, choose **Audio source → Direction → Speaker map**. Selecting a source resets **Direction** to **Left and right**.
 
 **Capture status.** A short overlay message shows connection changes. In **Appearance**, choose **Status always** to keep a visible indicator during quiet scenes.
 

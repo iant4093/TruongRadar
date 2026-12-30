@@ -487,7 +487,8 @@ static void snapshots(HINSTANCE instance) {
     c.p().view.thickness=10;
     render(L"controls-edges.bmp");
     c.p().view.style=2; c.p().view.color=swatches[2]; c.p().view.radius=180;
-    c.p().coverage=1; c.demo=2; c.demoPause=4000;
+    c.p().application=false; c.p().coverage=1;
+    c.demo=2; c.demoPause=4000;
     render(L"controls-mini.bmp");
     c.p()=Profile{}; c.page=2;
     render(L"controls-source.bmp");
