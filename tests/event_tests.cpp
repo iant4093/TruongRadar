@@ -259,6 +259,48 @@ void cadence(unsigned hz) {
     check(correct == 96 && !wrong && !missed, "all isolated onsets reach the expected side");
     check(worst <= step + 2 * hop, "strong onset visible within one analysis window and a draw");
 }
+
+// Vary the phase of a short, panned noise burst independently of the
+// capture and draw clocks. The background differs between the channels
+// and continues changing during every hit, including centered controls.
+void backgroundSweep(unsigned hz) {
+    const unsigned step=rate/hz;
+    unsigned correct=0, wrong=0, missed=0, falseSide=0, stray=0;
+    for (unsigned trial=0; trial<96; ++trial) {
+        Scene scene;
+        const unsigned direction=trial%3;
+        const unsigned start=rate/2+(trial*307)%step;
+        const float amplitude=trial%2 ? .17f : .075f;
+        unsigned random=0x936fa91u+trial;
+        unsigned seen=0;
+        const auto generate=[&](unsigned t, float* pair) {
+            const double time=double(t)/rate;
+            const float bed=static_cast<float>(.032+.009*std::sin(14.*time));
+            pair[trial%2]=bed*static_cast<float>(std::sin(2.*std::numbers::pi*223*time));
+            pair[1-trial%2]=.45f*bed*static_cast<float>(std::sin(2.*std::numbers::pi*331*time));
+            if (t<start || t>=start+6*hop) return;
+            random=1664525u*random+1013904223u;
+            const float burst=(float(random>>8)/8388608.f-1.f)*amplitude*(1.f-(t-start)/(6.f*hop));
+            pair[0]+=direction==1 ? burst*.3f : burst;
+            pair[1]+=direction==0 ? burst*.3f : burst;
+        };
+        while (scene.elapsed<start+6*hop+2*step) {
+            const auto mask=directions(scene.draw(step,generate));
+            if (scene.elapsed<=start) {
+                if (scene.elapsed>=rate/3 && mask) ++stray;
+            } else seen|=mask;
+        }
+        if (direction==2) {
+            if (seen) ++falseSide;
+        } else if (!seen) ++missed;
+        else if (seen==(direction==0?left:right)) ++correct;
+        else ++wrong;
+    }
+    std::printf("Variable background at %u Hz: %u/64 correct, %u missed, %u wrong, "
+                "%u/32 centered false sides, %u stray frames.\n",hz,correct,missed,wrong,falseSide,stray);
+    std::fflush(stdout);
+    check(!wrong && !falseSide && !stray && correct==64, "known bursts over varying stereo levels");
+}
 } // namespace
 
 int wmain() {
@@ -270,5 +312,7 @@ int wmain() {
     routing();
     cadence(30);
     cadence(60);
+    backgroundSweep(30);
+    backgroundSweep(60);
     return 0;
 }
