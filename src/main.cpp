@@ -555,7 +555,9 @@ void Controller::paint(HDC dc) {
     text(dc,titles[page],box(left,21,content-200,39),pal.ink,27,600);
     const wchar_t* subtitle=desc[page];
     if (page==0 && p().mode==4) {
-        if (p().coverage==2 || (live && frame.running && !mappable(frame)))
+        if (!live && demo==3 && p().detection==0)
+            subtitle=L"Strong only filters out this quiet hit. Choose Standard to see it.";
+        else if (p().coverage==2 || (live && frame.running && !mappable(frame)))
             subtitle=L"A ring marks new sounds. Activity only shows no direction.";
         else if (!live && demo==3)
             subtitle=L"A brief left sound stands out while a steady right sound fades into the background.";

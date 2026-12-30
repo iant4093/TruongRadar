@@ -66,7 +66,7 @@ On x64, run the installer for your Windows account. On either architecture, extr
 
 ## Try it by sight
 
-1. On **Radar**, open **Mixed sounds** and select **Overlapping sounds**. In this silent demo, **New sounds** picks out the brief left cue, **Clear side** follows the louder right side and **Balanced** shows both.
+1. On **Radar**, open **Mixed sounds** and select **Overlapping sounds**. In this silent demo, **New sounds** with **Standard** detection picks out the brief left cue, **Clear side** follows the louder right side and **Balanced** shows both. **Strong only** filters out this quiet hit.
 2. Start your game and let it play audio. Under **Listen to**, select the game to exclude other apps such as Discord. Choose **Show on** and a display.
 3. Select **Start radar** and switch back to the game. Press **Ctrl + Alt + R** to pause or resume. By default, closing the controls sends the app to the system tray.
 
