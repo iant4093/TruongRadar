@@ -10,6 +10,7 @@
 #include <ks.h>
 #include <ksmedia.h>
 #include <wrl.h>
+#include "outputwatch.h"
 
 #include <atomic>
 #include <mutex>
@@ -153,38 +154,12 @@ HRESULT activateApp(DWORD pid, HANDLE process, HANDLE stop, ComPtr<IAudioClient>
     return unknown ? unknown.As(&client) : E_NOINTERFACE;
 }
 
-class OutputChange final : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IMMNotificationClient> {
-    const std::wstring pinned;
-    void notifyPinned(LPCWSTR id) {
-        if (!pinned.empty() && id && CompareStringOrdinal(id, -1, pinned.c_str(), -1, TRUE) == CSTR_EQUAL)
-            SetEvent(changed.get());
-    }
-public:
-    explicit OutputChange(const std::wstring& id) : pinned(id) {}
-    Handle changed{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
-    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
-        if (pinned.empty() && flow == eRender && role == eConsole) SetEvent(changed.get());
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR id, DWORD state) override {
-        if (state != DEVICE_STATE_ACTIVE) notifyPinned(id);
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR id) override { notifyPinned(id); return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR id, PROPERTYKEY key) override {
-        if (key == PKEY_AudioEngine_DeviceFormat || key == PKEY_AudioEndpoint_PhysicalSpeakers)
-            notifyPinned(id);
-        return S_OK;
-    }
-};
-
 struct WatchOutput {
     ComPtr<IMMDeviceEnumerator> devices;
-    ComPtr<OutputChange> callback;
+    ComPtr<audio::OutputChange> callback;
 
     bool subscribe(IMMDeviceEnumerator* source, const std::wstring& id) {
-        callback = Make<OutputChange>(id);
+        callback = Make<audio::OutputChange>(id);
         if (!callback || !callback->changed ||
             FAILED(source->RegisterEndpointNotificationCallback(callback.Get()))) return false;
         devices = source;
@@ -295,8 +270,9 @@ std::optional<App> matchApp(const std::wstring& identity) {
 struct Capture::State {
     Handle cancel{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     std::thread worker;
-    // Low two bits select the response. Higher bits distinguish even a
+    // Low three bits select the response. Higher bits distinguish even a
     // round trip to the same response between two capture callbacks.
+    static constexpr uint64_t modeMask = 7;
     std::atomic<uint64_t> mode{};
     std::mutex lock;
     Frame snapshot;
@@ -348,7 +324,7 @@ struct Capture::State {
         audio::CueBuffer queued;
         queued.revision = mode.load(std::memory_order_relaxed);
         ULONGLONG lastPacket = 0;
-        int preset = static_cast<int>(queued.revision & 3u);
+        int preset = static_cast<int>(queued.revision & modeMask);
         constexpr DWORD tailWait = 20, idleWait = 100;
         const auto idle = [&](bool waited) {
             const auto age = GetTickCount64() - lastPacket;
@@ -425,7 +401,7 @@ struct Capture::State {
                     analyzer.reset();
                     queued = {};
                     queued.revision = nextMode;
-                    preset = static_cast<int>(nextMode & 3u);
+                    preset = static_cast<int>(nextMode & modeMask);
                     current = {};
                 }
                 if (stale || (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) {
@@ -485,6 +461,13 @@ struct Capture::State {
             hr = id.empty() ? endpoints->GetDefaultAudioEndpoint(eRender, eConsole, &device)
                             : endpoints->GetDevice(id.c_str(), &device);
             if (FAILED(hr)) return hr;
+            if (id.empty()) {
+                LPWSTR rawId = nullptr;
+                hr = device->GetId(&rawId);
+                if (FAILED(hr)) return hr;
+                std::unique_ptr<wchar_t, FreeOnExit> resolvedId(rawId);
+                if (!watch.callback->bindDefault(resolvedId.get())) return E_FAIL;
+            }
             DWORD deviceState = 0;
             hr = device->GetState(&deviceState);
             if (FAILED(hr)) return hr;
@@ -567,11 +550,11 @@ void Capture::stop() {
 }
 
 void Capture::setMode(int mode) {
-    const auto choice = static_cast<uint64_t>(std::clamp(mode, 0, 3));
+    const auto choice = static_cast<uint64_t>(std::clamp(mode, 0, 4));
     std::lock_guard guard(state->lock);
     const auto old = state->mode.load(std::memory_order_relaxed);
-    if ((old & 3u) == choice) return;
-    const auto next = ((old & ~uint64_t{3}) + 4) | choice;
+    if ((old & State::modeMask) == choice) return;
+    const auto next = ((old & ~State::modeMask) + (State::modeMask + 1)) | choice;
     state->shared.discontinuity();
     state->shared.revision = next;
     state->mode.store(next, std::memory_order_relaxed);

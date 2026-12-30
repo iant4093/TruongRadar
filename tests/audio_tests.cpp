@@ -1,6 +1,7 @@
 #include "analysis.h"
 #include "audio.h"
 #include "check.h"
+#include "outputwatch.h"
 #include "signal.h"
 
 #include <cstdio>
@@ -47,7 +48,7 @@ void packetEquivalence(unsigned rate, unsigned channels, uint32_t mask, Encoding
             packet.reset();
         }
         const bool silent = p == 0 || (p >= 10 && p < 27);
-        const int mode = (p / 3) % 4;
+        const int mode = (p / 3) % 5;
         const unsigned frames = lengths[p % 6];
         // Deliberately unaligned input with no padding after the last lane.
         std::vector<unsigned char> buffer(1 + frames * channels * stride);
@@ -150,7 +151,7 @@ void stalledReader() {
 
     worker.append(left, left, 902);
     shared.discontinuity();
-    shared.revision = 4;
+    shared.revision = 8;
     worker.tryPublish(gate, shared);
     check(!worker.waiting() && !shared.take(903).active() && !shared.audible,
           "a delayed reading from an earlier response cannot relight either side");
@@ -161,7 +162,7 @@ void stalledReader() {
 }
 
 void idleTail() {
-    for (int mode : {0, 1, 2, 3}) {
+    for (int mode : {0, 1, 2, 3, 4}) {
         Analyzer a(48000, 2, 3);
         Cues current, peaks, tail;
         float samples[480 * 2]{};
@@ -502,6 +503,57 @@ ULONGLONG created(HANDLE process) {
     return (static_cast<ULONGLONG>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
 }
 
+void outputNotifications() {
+    // Exercise the production callback directly, without changing a device
+    // or subscribing to any actual audio events.
+    for (bool followDefault : {false, true}) {
+        auto watch = Microsoft::WRL::Make<OutputChange>(std::wstring(followDefault ? L"" : L"Headset"));
+        check(watch && watch->changed, "create endpoint change callback");
+        const auto signaled = [&] { return WaitForSingleObject(watch->changed.get(), 0) == WAIT_OBJECT_0; };
+        watch->OnDefaultDeviceChanged(eRender, eConsole, L"Speakers");
+        check(signaled() == followDefault, "default switches during setup affect only unpinned capture");
+        if (followDefault) {
+            watch->OnDeviceRemoved(L"Other");
+            check(!signaled() && !watch->bindDefault(nullptr) && !watch->bindDefault(L""),
+                  "a default subscription requires a real playback device ID");
+            check(watch->bindDefault(L"Headset"), "bind the actual default endpoint");
+        }
+        check(!watch->bindDefault(L"Other"), "a published endpoint ID is immutable");
+        watch->OnDefaultDeviceChanged(eCapture, eConsole, L"Microphone");
+        watch->OnDefaultDeviceChanged(eRender, eCommunications, L"Other");
+        watch->OnPropertyValueChanged(L"Other", PKEY_AudioEngine_DeviceFormat);
+        watch->OnPropertyValueChanged(L"Headset", PKEY_Device_FriendlyName);
+        watch->OnDeviceStateChanged(L"Other", DEVICE_STATE_DISABLED);
+        watch->OnDeviceStateChanged(L"Headset", DEVICE_STATE_ACTIVE);
+        watch->OnDeviceRemoved(nullptr);
+        check(!signaled(), "unrelated audio events do not restart capture");
+        watch->OnPropertyValueChanged(L"HEADSET", PKEY_AudioEngine_DeviceFormat);
+        check(signaled(), "mix format changes reopen the active endpoint");
+        watch->OnPropertyValueChanged(L"Headset", PKEY_AudioEndpoint_PhysicalSpeakers);
+        check(signaled(), "speaker map changes reopen the active endpoint");
+        watch->OnDeviceStateChanged(L"Headset", DEVICE_STATE_UNPLUGGED);
+        check(signaled(), "unplugged active output invalidates capture");
+        watch->OnDeviceRemoved(L"Headset");
+        check(signaled(), "removed active output invalidates capture");
+        watch->OnDefaultDeviceChanged(eRender, eConsole, nullptr);
+        check(signaled() == followDefault, "default removal is still observed after binding");
+    }
+}
+
+void responseRevisions() {
+    Capture capture;
+    const auto expect = [&](int mode, uint64_t count) {
+        capture.setMode(mode);
+        const auto f = capture.frame();
+        check(!f.running && f.discontinuities == count, "response change invalidates earlier cues exactly once");
+    };
+    expect(0, 0);
+    expect(4, 1); expect(4, 1);
+    expect(3, 2); expect(4, 3);
+    expect(0, 4); expect(4, 5);
+    expect(5, 5); expect(-1, 6);
+}
+
 void appMatching() {
     const App original{41, L"Game.exe", 101, L"C:\\Games\\Trò chơi\\Game.exe"};
     const App other{42, L"Game.exe", 102, L"D:\\Games\\Trò chơi\\Game.exe"};
@@ -676,6 +728,8 @@ int wmain(int argc, wchar_t** argv) {
     dynamics();
     clearSideStability();
     clearSidePipeline();
+    outputNotifications();
+    responseRevisions();
     appMatching();
     invalidSource();
     std::puts("Audio format, packet equivalence, idle tails, handoff, direction, dynamics and capture scope checks passed.");

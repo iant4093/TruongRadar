@@ -20,6 +20,7 @@ int wmain() {
     p.name = L"Chơi 🎧"; p.coverage = 1; p.view.y = -50; p.view.indicator=true;
     original.profiles[0].identity=L"Test app";
     original.profiles[0].mode=3;
+    p.mode=4; p.detection=2;
     assert(save(original));
     const auto copy = load();
     assert(copy.active == 1 && copy.theme == 8 && copy.profiles.size() == 2);
@@ -27,7 +28,9 @@ int wmain() {
     assert(copy.profiles[1].coverage == 1 && !copy.profiles[1].application);
     assert(copy.profiles[0].identity==L"Test app" && copy.profiles[1].view.indicator);
     assert(copy.profiles[0].view.emphasis==0 && copy.profiles[1].view.emphasis==3);
-    assert(copy.profiles[0].mode==3 && copy.profiles[1].mode==0);
+    assert(copy.profiles[0].mode==3 && copy.profiles[1].mode==4);
+    assert(copy.profiles[0].detection==1 && copy.profiles[1].detection==2);
+    p.mode=0; p.detection=1;
     const auto file = fs::path(dataFolder()) / L"settings.json";
     // The controller persists on close. A fallback after a failed load must
     // never overwrite an unreadable file or one from a newer release.
@@ -60,10 +63,10 @@ int wmain() {
     assert(!save(tooLong) && load().profile().name==p.name);
     std::ofstream(file) << R"({"version":1,"profiles":[{"appOnly":true,"coverage":1}]})";
     assert(load().profile().coverage == 0 && !load().readOnly);
-    std::ofstream(file) << R"({"version":1,"profiles":[{"style":30,"gain":-20,"emphasis":4,"mode":4}],"active":9})";
+    std::ofstream(file) << R"({"version":1,"profiles":[{"style":30,"gain":-20,"emphasis":4,"mode":5,"detection":3}],"active":9})";
     assert(load().profile().view.style == 0 && load().profile().gain == 100);
     assert(load().profile().view.emphasis == 0);
-    assert(load().profile().mode == 0);
+    assert(load().profile().mode == 0 && load().profile().detection==1);
     fs::remove(file);
     assert(!load().readOnly);
 

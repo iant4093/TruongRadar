@@ -34,6 +34,7 @@ static JsonObject writeProfile(const Profile& p) {
     j.SetNamedValue(L"monitor", JsonValue::CreateStringValue(p.monitor));
     j.SetNamedValue(L"companion", JsonValue::CreateStringValue(p.companionMonitor));
     number(L"mode", p.mode); number(L"gain", p.gain); number(L"trail", p.trail);
+    number(L"detection", p.detection);
     number(L"destination", p.destination); number(L"coverage", p.coverage);
     number(L"style", v.style); number(L"radius", v.radius); number(L"thickness", v.thickness);
     number(L"opacity", v.opacity); number(L"x", v.x); number(L"y", v.y);
@@ -113,7 +114,8 @@ Config load() {
             if (!p.application && (!o.HasKey(L"device") ||
                 o.GetNamedValue(L"device").ValueType()!=JsonValueType::String ||
                 p.device.find(L'\0')!=wstring::npos)) return unavailable();
-            p.mode = number(o, L"mode", 0, 0, 3); p.gain = number(o, L"gain", 100, 25, 250);
+            p.mode = number(o, L"mode", 0, 0, 4); p.gain = number(o, L"gain", 100, 25, 250);
+            p.detection = number(o, L"detection", 1, 0, 2);
             p.trail = number(o, L"trail", 180, 0, 800);
             p.destination = number(o, L"destination", 0, 0, 2);
             p.coverage = number(o, L"coverage", 0, 0, 2);

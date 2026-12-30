@@ -104,6 +104,22 @@ static void exercise(Controller& c) {
     {
         const Profile before=c.p();
         c.p().application=false;
+        c.p().device=L"device-id";
+        c.p().sourceName=L"Speakers";
+        assert(c.source()==L"All apps · Speakers" && c.trayTip().find(c.source())!=wstring::npos);
+        c.setResponse(4);
+        c.demo=3;
+        c.demoPause=0;
+        c.layout();
+        assert(c.elements.at(Mode).value==L"New sounds" && c.elements.at(Gain).value==L"Standard");
+        const auto onset=c.sample();
+        assert(onset.events && onset.level[7]>0 && !onset.level[3]);
+        c.p().detection=0;
+        assert(!c.sample().level[7]);
+        c.p().detection=1;
+        c.demoPause=1000;
+        assert(c.sample().level==Frame{}.level);
+        c.setResponse(0);
         c.demo=2;
         constexpr int mapped[]{0,1,2,3,4,6,7};
         constexpr int lateral[]{7,8,3,3,3,7,7};

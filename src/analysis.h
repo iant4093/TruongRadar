@@ -50,12 +50,15 @@ inline float readSample(const unsigned char* bytes, Encoding type) noexcept {
 struct Cues {
     std::array<float, 9> level{}, accent{};
     SideCue side{};
+    bool events{}, hasAudio{};
 
     bool active() const noexcept {
         return std::any_of(level.begin(), level.end(), [](float x) { return x > 0; });
     }
 
     void include(const Cues& other) noexcept {
+        events |= other.events;
+        hasAudio |= other.hasAudio;
         // Keep the most recent clear direction for this draw, even if the
         // next hop is already quiet. A reversal replaces the whole cue.
         if (other.side.index>0 || side.index<0) side=other.side;
@@ -105,7 +108,7 @@ public:
         remember(highs, now);
         current = latest;
         updated = now;
-        if (highs.active()) audible = now;
+        if (highs.hasAudio || highs.active()) audible = now;
     }
 
     bool waiting() const noexcept { return size || discontinuities; }
@@ -132,11 +135,15 @@ public:
     }
 
     Cues take(uint64_t now) noexcept {
-        Cues result = now - updated <= lifetime ? current : Cues{};
+        // An onset belongs to one draw. Replaying a held current value
+        // would restart its on-screen lifetime without any new audio.
+        Cues result = !current.events && now - updated <= lifetime ? current : Cues{};
         // Repeating a stale winner would restart the short fade every tick.
         result.side={};
-        for (size_t i = 0; i < size; ++i)
-            if (now - at(i).time <= lifetime) result.include(at(i).peaks);
+        for (size_t i = 0; i < size; ++i) {
+            const auto& entry=at(i);
+            if (now - entry.time <= (entry.peaks.events ? 50 : lifetime)) result.include(entry.peaks);
+        }
         size = 0;
         return result;
     }
@@ -174,6 +181,7 @@ class Analyzer {
         std::array<float, 3> background{};
     };
     std::array<Channel, 32> history{};
+    std::array<std::array<float,4>,32> backgroundPower{};
     std::array<int, 32> positions{};
     unsigned channels, hop, sampleRate, count = 0;
     uint64_t expectedStart = 0;
@@ -292,11 +300,57 @@ class Analyzer {
         }
     }
 
+    // Compare increases in *power* before display gain, smoothing or peak
+    // aggregation. Subtracting dB levels instead would favor a quiet channel
+    // when the same centered sound is added to two unequal backgrounds.
+    void measureEvents(Cues& result, float scale) noexcept {
+        result.events = true;
+        std::array<float,9> change{};
+        constexpr float minimum = 1.e-6f; // -60 dBFS, before the profile's floor
+        const auto level = [](float power) {
+            return power > 6.31e-8f ? std::clamp(1.f + std::log10(power)*(10.f/72.f),0.f,1.f) : 0.f;
+        };
+        for (unsigned i=0; i<channels; ++i) {
+            auto& c=history[i];
+            auto& base=backgroundPower[i];
+            const float total=(c.sums[3]+c.previous[3])*scale;
+            result.hasAudio |= total>6.31e-8f;
+            float increase=0, onset=0;
+            // Three frequency bands plus full range. The full-range cap
+            // prevents a filter's residual ringing becoming a new sound.
+            for (size_t b=0; b<base.size(); ++b) {
+                const float power=(c.sums[b]+c.previous[b])*scale;
+                const float difference=power-base[b];
+                increase=std::max(increase,difference);
+                if (power >= 4.f*base[b]) onset=std::max(onset,difference);
+                base[b]+=difference*(difference>0 ? .18f : .10f);
+                if (base[b]<1.e-14f) base[b]=0;
+            }
+            c.previous=c.sums;
+            c.sums={};
+            c.reported={};
+            const int index=positions[i];
+            // Keep the other side's increase in the comparison even when it
+            // falls below the relative gate on a loud bed of background sound.
+            change[index]=std::max(change[index],level(std::min(total,increase)));
+            onset=std::min(onset,total);
+            if (onset>=minimum) {
+                result.level[index]=std::max(result.level[index],level(onset));
+                result.accent[index]=1.f;
+            }
+        }
+        result.side=clearSide(result.level,result.accent,&sideHistory,12.f/72.f,&change);
+    }
+
     // A shared -72 to 0 dBFS range keeps a quiet side quiet even during a loud
     // event on the other side. Background tracking affects only the accent.
     void measure(int mode, Cues& result) noexcept {
         result = {};
         const float scale = 0.5f / static_cast<float>(hop);
+        if (mode==4) {
+            measureEvents(result,scale);
+            return;
+        }
         for (unsigned i = 0; i < channels; ++i) {
             Channel& c = history[i];
             const float energy = (c.sums[3] + c.previous[3]) * scale;
@@ -339,6 +393,7 @@ public:
 
     void reset() noexcept {
         history = {};
+        backgroundPower = {};
         count = 0;
         expectedStart = 0;
         sideHistory = {};

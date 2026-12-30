@@ -42,7 +42,7 @@ inline void applyCoverage(Frame& f, int coverage) {
 }
 
 inline bool clearSideEnabled(const Frame& f, const Profile& p) {
-    return p.mode==3 && mappable(f) && p.coverage!=2 && (p.coverage==0 || f.channels==2);
+    return (p.mode==3 || p.mode==4) && mappable(f) && p.coverage!=2 && (p.coverage==0 || f.channels==2);
 }
 
 inline void showSide(Frame& f, SideCue side) {
@@ -56,9 +56,19 @@ inline void showSide(Frame& f, SideCue side) {
 // Both the silent demo and live capture use the selected directions before
 // sensitivity is applied. Only live frames carry a timed history of peaks.
 inline bool applyProfileCoverage(Frame& f, const Profile& p) {
+    f.events=p.mode==4;
     const bool filtered=clearSideEnabled(f,p);
     if (filtered) showSide(f,f.side);
     else applyCoverage(f,p.coverage);
+    if (f.events) {
+        // The detection setting gates the measured increase, independently
+        // of how large the player prefers the displayed markers to be.
+        constexpr float floors[]{30.f/72.f,20.f/72.f,12.f/72.f}; // -42, -52, -60 dBFS
+        const float floor=floors[std::clamp(p.detection,0,2)];
+        for (size_t i=0;i<f.level.size();++i) {
+            if (f.level[i]<floor) f.level[i]=f.accent[i]=0;
+        }
+    }
     return filtered;
 }
 
@@ -66,6 +76,35 @@ struct Envelope {
     Frame last;
     uint64_t time = 0;
     bool wasFiltered=false;
+    std::array<uint64_t,9> born{};
+    std::array<float,9> peaks{};
+    int coverage=-1, detection=-1;
+    void updateEvents(Frame& f, const Profile& p, uint64_t now, bool lateral) {
+        if (!last.events || !sameStream(last,f) || last.discontinuities!=f.discontinuities ||
+            p.coverage!=coverage || p.detection!=detection || now<time) {
+            peaks={}; born={};
+        }
+        coverage=p.coverage;
+        detection=p.detection;
+        // The most recent side replaces the old one even during a long
+        // trail. Discrete speakers have independent lifetimes.
+        if (lateral && f.level[7]>0) peaks[3]=0;
+        if (lateral && f.level[3]>0) peaks[7]=0;
+        const int duration=std::clamp(p.trail,0,700);
+        const int hold=std::min(90,duration/2);
+        for (size_t i=0; i<f.level.size(); ++i) {
+            const auto age=now-born[i];
+            if (f.level[i]>0) {
+                if (age>static_cast<uint64_t>(hold)) peaks[i]=0;
+                peaks[i]=std::max(peaks[i],f.level[i]);
+                born[i]=now;
+            } else if (age>=static_cast<uint64_t>(duration)) peaks[i]=0;
+            const float t=static_cast<float>(now-born[i]);
+            const float fade=duration && t>hold ? (duration-t)/(duration-hold) : 1.f;
+            f.level[i]=std::min(1.f,peaks[i]*p.gain/100.f)*std::max(0.f,fade);
+            f.accent[i]=f.level[i]>0 ? std::max(0.f,1.f-t/90.f) : 0.f;
+        }
+    }
     Frame update(Frame f, const Profile& p, uint64_t now) {
         if (!f.running || f.failed) {
             *this = {};
@@ -73,9 +112,14 @@ struct Envelope {
             return f;
         }
         const bool filtered=applyProfileCoverage(f,p);
+        if (f.events) {
+            updateEvents(f,p,now,filtered);
+            last=f; time=now; wasFiltered=filtered;
+            return f;
+        }
         // A fresh cue replaces the old direction immediately. An audible
         // tie goes dark. Only silence or a missing hop gets a short fade.
-        const bool same = sameStream(last, f) && f.discontinuities == last.discontinuities &&
+        const bool same = !last.events && sameStream(last, f) && f.discontinuities == last.discontinuities &&
             filtered==wasFiltered && (!filtered || f.side.index<0);
         const int trail=filtered?std::min(60,p.trail):p.trail;
         const float decay = same && trail ? float(now - time) / trail : 1.f;
@@ -119,6 +163,24 @@ inline Frame example(uint64_t ms, int preset) {
         f.level[3] = .8f;
         if (ms % 2000 < 500) { f.level[7] = .38f; f.accent[7] = .95f; }
     }
+    return f;
+}
+
+// The silent examples describe recent onsets. A continuing background
+// has no new energy even if its steady level exceeds a later hit.
+inline Frame eventExample(uint64_t ms, int preset) {
+    auto f=example(ms,preset);
+    if (preset==0) {
+        f.level={}; f.accent={};
+        constexpr int sectors[]{0,3,6,2};
+        constexpr float strength[]{.75f,.58f,.36f,.73f};
+        const auto i=ms/780%4;
+        if (ms%780<450) f.level[sectors[i]]=strength[i];
+    } else if (preset==3) {
+        f.level[3]=0;
+    }
+    for (size_t i=0;i<f.level.size();++i) f.accent[i]=f.level[i]>0 ? .75f : 0.f;
+    f.side=clearSide(f.level,f.accent,nullptr,12.f/72.f);
     return f;
 }
 }

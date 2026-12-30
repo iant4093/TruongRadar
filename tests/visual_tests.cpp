@@ -115,6 +115,11 @@ void pixelTests() {
         double x{}, y{};
         const int loud = bitmap.draw(frame, opts, &x, &y);
         check(loud > quiet && x < cx && std::abs(y - cy) < 2, "stereo stays lateral");
+        frame.events = true;
+        const int event = bitmap.draw(frame, opts, &x, &y);
+        check(event > 0 && x < cx && std::abs(y - cy) < 2, "event preview stays lateral");
+        if (style != 1) check(event < loud, "event preview uses a short arc");
+        frame.events = false;
         frame.level[3] = .2f;
         check(bitmap.draw(frame, opts) > loud, "simultaneous quiet right cue");
         frame.failed = true;
@@ -361,6 +366,41 @@ void overlayPixels(Image& image, RECT area) {
     GdiFlush();
 }
 
+// With the default teal palette, the bright, nearly white pixels isolate
+// the chevron from the bar. Its tip must be farther out than both wings.
+void checkMarker(const Image& image, double cx, double cy, int dx, int dy) {
+    if (image.high) return; // System foreground and marker share a color.
+    const auto marker = [](DWORD p) {
+        const int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+        return r > 145 && std::abs(r - g) < 22 && std::abs(r - b) < 22;
+    };
+    double x = 0, y = 0;
+    int count = 0;
+    for (int i = 0; i < width * height; ++i) {
+        if (!marker(image.data[i])) continue;
+        x += i % width;
+        y += i / width;
+        ++count;
+    }
+    check(count > 12, "visible event chevron");
+    x /= count;
+    y /= count;
+    check((dx ? (x - cx) * dx > 4 : std::abs(x - cx) < 2) &&
+          (dy ? (y - cy) * dy > 4 : std::abs(y - cy) < 2), "event chevron in the correct sector");
+    double tip = 0, wingA = 0, wingB = 0;
+    for (int i = 0; i < width * height; ++i) {
+        if (!marker(image.data[i])) continue;
+        const double u = i % width - x, v = i / width - y;
+        const double axial = u * dx + v * dy, across = u * dy - v * dx;
+        if (std::abs(across) < 2) tip = std::max(tip, axial);
+        if (axial < 0) {
+            wingA = std::max(wingA, across);
+            wingB = std::max(wingB, -across);
+        }
+    }
+    check(tip > 2 && wingA > 3 && wingB > 3, "outward tip and two distinct trailing wings");
+}
+
 void overlayPixelTests(HWND owner, LONG left, bool large) {
     const RECT area{left, 0, left + width, height};
     check(!MonitorFromRect(&area, MONITOR_DEFAULTTONULL), "overlay test is offscreen");
@@ -412,15 +452,33 @@ void overlayPixelTests(HWND owner, LONG left, bool large) {
             }
             check(sign(x / weight - cx) == dx[s] && sign(y / weight - cy) == dy[s],
                   "layered overlay direction");
+            if (!large) {
+                const std::vector<DWORD> original(image.data, image.data + width * height);
+                f.events = true;
+                draw();
+                if (s == 8) {
+                    check(std::equal(original.begin(), original.end(), image.data),
+                          "undirected activity never gains a marker");
+                } else {
+                    checkMarker(image, cx, cy, dx[s], dy[s]);
+                }
+                f.events = false;
+                draw();
+                check(std::equal(original.begin(), original.end(), image.data),
+                      "switching off event markers clears all their pixels at unchanged levels");
+            }
         }
+        f.events = true;
         opts.opacity = 0;
         draw();
         check(blank(), "zero opacity clears live overlay");
+        f.events = false;
         opts.opacity = 90;
     }
     f.level.fill(.7f);
     opts.emphasis = 1;
     opts.reduced = true;
+    f.events = true;
     draw();
     const std::vector<DWORD> dense(image.data, image.data + width * height);
     f.accent.fill(0);
@@ -434,6 +492,7 @@ void overlayPixelTests(HWND owner, LONG left, bool large) {
         check(std::equal(dense.begin() + end - width / 2, dense.begin() + end,
                          image.data + end - width / 2), "unchanged right side stays intact");
     }
+    f.events = false;
     // In Stronger cue mode the far strip can gain or lose an outline even
     // when its own level is unchanged. Exercise incremental updates in place.
     const auto halfMatches = [&](const std::vector<DWORD>& reference, int x) {
@@ -578,6 +637,10 @@ void panelPixelTests(Visual& panel, bool caption) {
         frame.level[7] = .86f;
         const auto left = pixels();
         check(left != quiet, "panel displays a left cue");
+        frame.events = true;
+        check(pixels() != left, "software panel draws an event arrow on unchanged audio");
+        frame.events = false;
+        check(pixels() == left, "leaving event mode restores the panel");
         frame.level[7] = 0;
         frame.level[3] = .86f;
         const auto right = pixels();

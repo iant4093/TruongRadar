@@ -17,6 +17,7 @@ struct Frame {
     // Preserve stream boundaries even when the UI misses the transition frame.
     ULONGLONG streamId{}, discontinuities{};
     SideCue side{};
+    bool events = false;
 };
 struct Options {
     int style = 0;

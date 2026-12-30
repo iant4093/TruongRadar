@@ -19,7 +19,8 @@ struct SideHistory {
 };
 
 inline SideCue clearSide(const std::array<float,9>& levels,
-                         const std::array<float,9>& accents, SideHistory* history=nullptr) noexcept {
+                         const std::array<float,9>& accents, SideHistory* history=nullptr,
+                         float floor=.25f, const std::array<float,9>* competition=nullptr) noexcept {
     const SideHistory prior=history?*history:SideHistory{};
     if (history) *history={};
     const int left=levels[0]>levels[7]?0:7;
@@ -31,10 +32,15 @@ inline SideCue clearSide(const std::array<float,9>& levels,
     const int side=fromLeft?7:3;
     const float strength=levels[winner];
     // Before sensitivity or persistence, one unit spans -72 to 0 dBFS.
-    // Ignore very low levels (< -54 dBFS). A side must lead by 4 dB to
+    // Ignore very low levels (default -54 dBFS). A side must lead by 4 dB to
     // appear. Keep it down to 3 dB to prevent flicker at the boundary.
-    if (strength < .25f) return {};
-    const float leadDb=(strength-levels[fromLeft?r:l])*72.f;
+    if (strength < floor) return {};
+    float other=levels[fromLeft?r:l];
+    if (competition) {
+        const auto& c=*competition;
+        other=std::max(other,fromLeft ? std::max({c[2],c[3],c[4]}) : std::max({c[0],c[6],c[7]}));
+    }
+    const float leadDb=(strength-other)*72.f;
     if (leadDb < (prior.active==side?3.f:4.f)) return {0};
     // Ignore one-hop fluctuations near the threshold. A distinct impulse
     // (6 dB or more) still appears on its first hop. Static previews have

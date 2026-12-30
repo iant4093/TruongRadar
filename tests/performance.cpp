@@ -191,7 +191,7 @@ int wmain(int argc,wchar_t** argv) {
     const bool paced=arg(3,0)!=0, preview=arg(4,1)!=0;
     const int destination=arg(5,-1), style=arg(6,-1), mode=arg(7,-1), channels=arg(8,0);
     require(seconds>=1 && seconds<=300 && (hz==30||hz==60));
-    require(destination>=-1 && destination<3 && style>=-1 && style<3 && mode>=-1 && mode<4);
+    require(destination>=-1 && destination<3 && style>=-1 && style<3 && mode>=-1 && mode<5);
     require(channels==0||channels==1||channels==2||channels==6||channels==8);
     const int height=arg(9,1080);
     require(height>=720 && height<=4320);
@@ -203,7 +203,7 @@ int wmain(int argc,wchar_t** argv) {
     for (int count : {1,2,6,8}) if (!channels||count==channels)
         for (int d : {0,1,2}) if (destination<0||d==destination)
             for (int s : {0,1,2}) if (style<0||s==style)
-                for (int m : {0,1,2,3}) if (mode<0||m==mode)
+                for (int m : {0,1,2,3,4}) if (mode<0||m==mode)
                     run(paced,hz,seconds,s,d,m,count,preview,area,large);
     std::filesystem::remove(dir/L"companion.bin");
     std::filesystem::remove(dir);

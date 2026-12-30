@@ -134,6 +134,9 @@ struct Canvas {
         brush->SetColor(color);
         target->DrawLine(a, b, brush.Get(), width, round ? graphics().rounded.Get() : nullptr);
     }
+    void segment(Point a, Point b, Color color, float width) {
+        line(a, b, color, width, true);
+    }
     void ring(Point center, float radius, Color color, float width) {
         brush->SetColor(color);
         target->DrawEllipse(D2D1::Ellipse(center, radius, radius), brush.Get(), width);
@@ -344,6 +347,44 @@ bool active(const Frame& frame) {
 struct OverlayCanvas;
 void paintArc(OverlayCanvas&, const Layout&, float, float, const Cue&);
 
+// Edges use thin independent windows. Allow room behind a strip for the
+// arrowhead, including its round ends and outline, only in New sounds.
+LONG edgeBand(const Layout& box, bool events) {
+    return static_cast<LONG>(std::min(std::floor(std::min(box.w, box.h) / 3.f),
+        std::ceil(box.weight * 1.2f + (events ? 23.f : 14.f) * box.scale)));
+}
+
+void paintChevron(auto& cv, const Layout& box, int sector, const Cue& q, bool edges) {
+    // Always point to the measured sector. Only the bar or arc grows with
+    // loudness, so the player doesn't need to follow a moving midpoint.
+    constexpr float d = .70710678f;
+    constexpr Point axes[]{{-d,-d},{0,-1},{d,-d},{1,0},{d,d},{0,1},{-d,d},{-1,0}};
+    const auto [nx, ny] = axes[sector];
+    const float inner = .58f * box.weight;
+    const float room = edges ? (edgeBand(box, true) - box.inset - inner - 1.f) * .5f
+                             : box.radius * .14f;
+    const float arm = std::min(8.f * box.scale, room);
+    if (arm < 2.f) return;
+    const float inset = inner + .55f * arm;
+    Point tip{};
+    if (edges) {
+        const float margin = box.inset + inset;
+        tip = {nx == 0 ? box.w * .5f : nx < 0 ? margin : box.w - margin,
+               ny == 0 ? box.h * .5f : ny < 0 ? margin : box.h - margin};
+    } else {
+        tip = {box.center.x + nx * (box.radius - inset),
+               box.center.y + ny * (box.radius - inset)};
+    }
+    const Point a{tip.x - arm * (nx + ny), tip.y - arm * (ny - nx)};
+    const Point b{tip.x - arm * (nx - ny), tip.y - arm * (ny + nx)};
+    const auto stroke = [&](Color color, float width) {
+        cv.segment(a, tip, color, width);
+        cv.segment(tip, b, color, width);
+    };
+    if (q.contrast) stroke(q.keyline, arm * .78f);
+    stroke(box.highContrast ? q.fill : ink(0xf7fcff, q.fill.a), arm * .42f);
+}
+
 void paintCues(auto& cv, const Layout& box, const Frame& frame, const Options& o,
                unsigned sectors = 0x1ffu) {
     if (frame.running && !frame.failed && o.opacity > 0) {
@@ -357,9 +398,16 @@ void paintCues(auto& cv, const Layout& box, const Frame& frame, const Options& o
             } else if (o.style == 1) {
                 paintEdge(cv, box, i, q);
             } else {
-                const float span = (frame.channels == 2 ? .78f : .346f) * (.21f + .79f * q.level);
+                const float span = frame.events ? .12f + .17f * q.level :
+                    (frame.channels == 2 ? .78f : .346f) * (.21f + .79f * q.level);
                 paintArc(cv, box, (i - 1) * pi / 4.f, span, q);
             }
+        }
+        // Draw last so undirected bass cannot cover a marker on a small radar.
+        if (frame.events) {
+            for (int i = 0; i < 8; ++i)
+                if ((sectors & (1u << i)) && unit(frame.level[i]) > threshold)
+                    paintChevron(cv, box, i, cue(frame, i, box, o), o.style == 1);
         }
     }
 }
@@ -563,6 +611,31 @@ struct OverlayCanvas {
             block(begin, end - begin, pack(color, unit(outer - dy)));
             for (int x = end; x < r; ++x) tip(x);
             y = bottom;
+        }
+    }
+
+    // The fast strip rasterizer above assumes horizontal or vertical lines.
+    // Clip each short chevron arm to the current DIB, then antialias using
+    // the distance to its finite segment (including the two round caps).
+    void segment(Point a, Point b, Color color, float width) const {
+        const float ax = a.x - origin.x - .5f, ay = a.y - origin.y - .5f;
+        const float vx = b.x - a.x, vy = b.y - a.y;
+        const float outer = .5f * (width + 1.f);
+        const int left = std::max(0, int(std::ceil(std::min(ax, ax + vx) - outer)));
+        const int right = std::min(w - 1, int(std::floor(std::max(ax, ax + vx) + outer)));
+        const int top = std::max(0, int(std::ceil(std::min(ay, ay + vy) - outer)));
+        const int bottom = std::min(h - 1, int(std::floor(std::max(ay, ay + vy) + outer)));
+        const float inv = 1.f / (vx * vx + vy * vy);
+        const DWORD solid = pack(color);
+        for (int y = top; y <= bottom; ++y) {
+            for (int x = left; x <= right; ++x) {
+                const float u = std::clamp(((x - ax) * vx + (y - ay) * vy) * inv, 0.f, 1.f);
+                const float dx = x - ax - u * vx, dy = y - ay - u * vy;
+                const float square = dx * dx + dy * dy;
+                if (square >= outer * outer) continue;
+                const float alpha = outer - std::sqrt(square);
+                span(pixels + y * w + x, 1, alpha >= 1.f ? solid : pack(color, alpha));
+            }
         }
     }
 
@@ -1243,8 +1316,7 @@ struct Visual::Impl {
                         std::min(w, static_cast<LONG>(std::ceil(box.center.x + size))),
                         std::min(h, static_cast<LONG>(std::ceil(box.center.y + size)))};
         };
-        const LONG pad = std::min(std::min(w, h) / 3,
-            static_cast<LONG>(std::ceil(box.weight * 1.2f + 14.f * box.scale)));
+        const LONG pad = edgeBand(box, frame.events);
         const bool edges = opts.style == 1 && pad > 0;
         const std::array<RECT, 5> regions{{
             edges ? RECT{0, 0, w, pad} : square(box.radius),
@@ -1406,7 +1478,7 @@ void Visual::update(const Frame& frame, const Options& opts, int coverage) {
         }
         v.updateNotice(frame, opts.indicator);
     }
-    const bool redraw = v.retry || !sameOptions(opts, v.opts);
+    const bool redraw = v.retry || frame.events != v.frame.events || !sameOptions(opts, v.opts);
     const bool same = frame.running == v.frame.running && frame.failed == v.frame.failed &&
         frame.channels == v.frame.channels &&
         (!frame.running || (frame.level == v.frame.level && (opts.reduced || frame.accent == v.frame.accent)));
