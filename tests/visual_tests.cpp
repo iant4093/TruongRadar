@@ -47,6 +47,7 @@ void blendTests() {
 
 // Exercise the actual Direct2D renderer on a memory DC. Never read the desktop.
 struct Image {
+    int columns, rows;
     HDC dc = CreateCompatibleDC(nullptr);
     HBITMAP bitmap{};
     HGDIOBJ old{};
@@ -54,7 +55,7 @@ struct Image {
     bool high{};
     DWORD background = 0x101214;
     DWORD foreground{};
-    Image() {
+    Image(int w = width, int h = height) : columns(w), rows(h) {
         HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW), 0, nullptr};
         high = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) &&
             (contrast.dwFlags & HCF_HIGHCONTRASTON);
@@ -65,8 +66,8 @@ struct Image {
         }
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biWidth = columns;
+        info.bmiHeader.biHeight = -rows;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
@@ -81,11 +82,11 @@ struct Image {
         DeleteDC(dc);
     }
     int draw(const Frame& frame, const Options& opts, double* x = nullptr, double* y = nullptr) {
-        drawPreview(dc, {0, 0, width, height}, frame, opts);
+        drawPreview(dc, {0, 0, columns, rows}, frame, opts);
         GdiFlush();
         int count = 0;
         double sumX = 0, sumY = 0;
-        for (int i = 0; i < width * height; ++i) {
+        for (int i = 0; i < columns * rows; ++i) {
             const auto pixel = data[i];
             const auto green = (pixel >> 8) & 255;
             const auto red = (pixel >> 16) & 255;
@@ -93,8 +94,8 @@ struct Image {
                                       : green > 82 && green > red + 20;
             if (visible) {
                 ++count;
-                sumX += i % width;
-                sumY += i / width;
+                sumX += i % columns;
+                sumY += i / columns;
             }
         }
         if (x && count) *x = sumX / count;
@@ -850,6 +851,122 @@ void panelPixelTests(Visual& panel, bool caption) {
     }
 }
 
+// Print both software panels while an overlay provides a matching DIB.
+// Recreate the panels after the overlay is gone to obtain independent pixels.
+void sharedOverlayTests(HWND owner, RECT area) {
+    check(!MonitorFromRect(&area, MONITOR_DEFAULTTONULL), "shared overlay is offscreen");
+    Options opts;
+    opts.thickness = 14;
+    opts.emphasis = 3;
+    opts.x = 8;
+    opts.y = -4;
+    Visual overlay;
+    overlay.show(owner, area, false, opts);
+    check(overlay.visible(), "overlay for shared panels");
+    const auto dpi = GetDpiForWindow(overlay.handle());
+    Visual companion, preview;
+    const auto open = [&] {
+        companion.show(owner, area, true, opts);
+        const auto pane = companion.handle();
+        // A normal-sized companion and preview both use the overlay's
+        // native radius. Their centers differ, including the caption offset.
+        check(SetWindowPos(pane, nullptr, area.left, area.top, MulDiv(452,dpi,96),
+                           MulDiv(468,dpi,96), SWP_NOZORDER | SWP_NOACTIVATE) != 0,
+              "size shared companion");
+        RECT bounds{};
+        check(GetClientRect(pane, &bounds) && !IsRectEmpty(&bounds), "shared panel bounds");
+        preview.showPreview(pane, bounds, opts);
+        check(preview.visible() && companion.visible(), "both shared panels visible");
+        return bounds;
+    };
+    const RECT bounds = open();
+    Image image(bounds.right, bounds.bottom);
+    const auto count = static_cast<size_t>(bounds.right) * bounds.bottom;
+    const auto print = [&](Visual& panel, const Frame& frame, const Options& options) {
+        panel.update(frame, options, 1);
+        std::fill_n(image.data, count, 0u);
+        SendMessageW(panel.handle(), WM_PRINTCLIENT, reinterpret_cast<WPARAM>(image.dc), PRF_CLIENT);
+        GdiFlush();
+        return std::vector<DWORD>(image.data, image.data + count);
+    };
+    struct Sample {
+        Frame frame;
+        Options options;
+        int tolerance;
+        std::vector<DWORD> captioned, plain;
+    };
+    std::vector<Sample> samples;
+    const auto record = [&](const Frame& frame, const Options& options, bool share) {
+        if (share) overlay.update(frame, options, 1);
+        samples.push_back({frame, options, share ? 3 : 0, print(companion, frame, options),
+                           print(preview, frame, options)});
+    };
+    Frame f;
+    f.running = f.events = true;
+    f.status = L"Live";
+    f.channels = 8;
+    f.mask = 0x63f;
+    f.level = {.95f,.36f,.81f,.56f,.84f,0.f,.96f,.48f,.73f};
+    f.accent.fill(.8f);
+    record(f, opts, true);
+    f.level = {};
+    f.level[3] = .83f;
+    record(f, opts, true);
+    check(samples[0].plain != samples[1].plain && samples[0].captioned != samples[1].captioned,
+          "both panels change with the shared image");
+
+    // Leave the overlay on the previous frame. Each changed input below
+    // must independently prevent reuse, even with identical geometry.
+    Frame next = f;
+    next.level[7] = .92f;
+    record(next, opts, false);
+    next = f;
+    next.accent[3] = 0.f;
+    record(next, opts, false);
+    next = f;
+    next.running = false;
+    record(next, opts, false);
+    next = f;
+    next.failed = true;
+    record(next, opts, false);
+    Options recolored = opts;
+    recolored.color = RGB(255, 128, 30);
+    record(f, recolored, false);
+    f.events = false;
+    record(f, opts, false);
+    record(f, opts, true);
+    f.channels = 2;
+    f.mask = 3;
+    record(f, opts, false);
+    record(f, opts, true);
+    overlay.hide();
+    record(f, opts, false); // identical key after the source bitmap was released
+
+    preview.hide();
+    companion.hide();
+    const auto fresh = open();
+    check(EqualRect(&fresh, &bounds) != 0, "fresh panel matches shared layout");
+    for (const auto& sample : samples) {
+        const auto compare = [&](Visual& panel, const std::vector<DWORD>& cached) {
+            SendMessageW(panel.handle(), WM_SYSCOLORCHANGE, 0, 0);
+            const auto direct = print(panel, sample.frame, sample.options);
+            for (size_t i = 0; i < count; ++i) {
+                if (direct[i] == cached[i]) continue;
+                // Shared draws round the premultiplied strokes before
+                // compositing onto the guides. Fallbacks must be exact.
+                for (int shift = 0; shift < 32; shift += 8) {
+                    const int a = (direct[i] >> shift) & 255, b = (cached[i] >> shift) & 255;
+                    check(std::abs(a-b) <= sample.tolerance, "shared panel matches fresh BGRA pixels");
+                }
+            }
+        };
+        compare(companion, sample.captioned);
+        compare(preview, sample.plain);
+    }
+    std::printf("PASS  %zu overlay and panel comparisons, including stale inputs and release\n",
+                2 * samples.size());
+}
+
 // Optional snapshots use the same isolated, premultiplied overlay pixels as
 // the assertions above. No game, audio device or desktop capture is involved.
 void eventSnapshots(HWND owner, LONG left) {
@@ -992,6 +1109,7 @@ void windowTests() {
     companion.hide();
     overlay.hide();
     check(!overlay.visible() && !companion.visible() && !IsWindow(first), "destroy display windows");
+    sharedOverlayTests(owner, virtualBounds);
     DestroyWindow(owner);
 }
 } // namespace

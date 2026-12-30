@@ -1,5 +1,7 @@
 #include "visual.h"
 #include "blend.h"
+#include "edge.h"
+#include "halo.h"
 #include "signal.h"
 
 #include <d2d1.h>
@@ -160,7 +162,7 @@ Layout layout(float w, float h, View view, float dpi, const Options& o) {
     const bool preview = view == View::Preview;
     const float shortSide = std::min(w, h);
     // At small preview sizes preserve the full composition, including the edge insets.
-    const float scale = std::max(.10f, preview ? shortSide / 350.f : dpi / 96.f);
+    const float scale = std::max(.10f, preview ? std::min(shortSide / 350.f, dpi / 96.f) : dpi / 96.f);
     const float gap = std::min(20.f * scale, shortSide * .07f);
     const float span = std::max(1.f, std::min(w, h - (companion ? 46.f * scale : 0.f)));
     const float edgeWeight = std::clamp(o.thickness, 1, 64) * scale;
@@ -168,13 +170,20 @@ Layout layout(float w, float h, View view, float dpi, const Options& o) {
     // path. Reserve room for that plus the stronger side's outline and glow.
     const float guard = edgeWeight * .58f + 6.f * scale;
     const float limit = std::max(1.f, span * .5f - std::max(gap, guard));
-    const float desired = companion ? span * std::clamp(o.radius / 360.f, .14f, .44f)
-                                    : std::clamp(o.radius, 12, 2000) * scale;
+    // Show the configured radius at native DPI when it fits a normal
+    // companion. Continue scaling when enlarged or reduced, and keep the
+    // mini companion magnified independently of its small overlay.
+    float desired = std::clamp(o.radius, 12, 2000) * scale;
+    if (companion) {
+        desired = mini ? span * std::clamp(o.radius / 360.f, .14f, .44f) :
+            std::clamp(float(o.radius), 50.4f, 158.4f) * std::clamp(scale, span / 420.f, span / 320.f);
+    }
     const float r = std::min(limit, desired * (mini ? (companion ? .78f : .47f) : 1.f));
     const float weight = std::max(1.f, o.style == 1 ? std::min(shortSide * .05f, edgeWeight)
         : std::min(r * .25f, edgeWeight * (mini && !companion ? .73f : 1.f)));
     const float reach = std::min(shortSide * .5f, r + weight + 6.f * scale);
     Point c = {w * .5f, h * .5f - (companion ? 18.f * scale : 0.f)};
+    if (companion || preview) c = {std::round(c.x), std::round(c.y)};
     if (!companion && o.style != 1) {
         if (mini) c = {w - reach - gap, reach + gap};
         c.x = std::clamp(c.x + scale * o.x, reach, w - reach);
@@ -260,7 +269,7 @@ Cue cue(const Frame& frame, int channel, const Layout& box, const Options& o) {
             fill, glow, ink(0x04080a, fill.a), ink(0xffffff, fill.a * .84f * extra), o.contrast, emphasize};
 }
 
-void paintRing(auto& cv, Point c, float r, const Cue& q) {
+void paintRing(Canvas& cv, Point c, float r, const Cue& q) {
     cv.ring(c, r, q.glow, q.width + q.outline * 6);
     if (q.contrast)
         cv.ring(c, r, q.keyline, q.width + 2 * q.outline);
@@ -324,6 +333,9 @@ void paintEdge(auto& cv, const Layout& box, int index, const Cue& q) {
     const float x = index == 0 || index >= 6 ? inset : w - inset;
     const float y = index <= 2 ? inset : h - inset;
     auto strip = [&](Point a, Point b) {
+        if constexpr (requires { cv.pixels; }) {
+            if (paintStripBody(cv, a, b, q)) return;
+        }
         cv.line(a, b, q.glow, q.width + 5 * q.outline, true);
         if (q.emphasize)
             cv.line(a, b, q.highlight, q.width + 3.5f * q.outline, true);
@@ -349,6 +361,7 @@ bool active(const Frame& frame) {
         [](float value) { return unit(value) > threshold; });
 }
 struct OverlayCanvas;
+void paintRing(OverlayCanvas&, Point, float, const Cue&);
 void paintArc(OverlayCanvas&, const Layout&, float, float, const Cue&);
 
 // Edges use thin independent windows. Allow room behind a strip for the
@@ -472,10 +485,10 @@ bool drawDC(HDC dc, const RECT& rect, const Layout& box, const Frame& frame,
 }
 } // namespace
 
-void drawPreview(HDC dc, RECT bounds, const Frame& frame, const Options& opts) {
+void drawPreview(HDC dc, RECT bounds, const Frame& frame, const Options& opts, UINT dpi) {
     if (!dc || IsRectEmpty(&bounds)) return;
     auto box = layout(static_cast<float>(bounds.right - bounds.left),
-                      static_cast<float>(bounds.bottom - bounds.top), View::Preview, 96, opts);
+                      static_cast<float>(bounds.bottom - bounds.top), View::Preview, float(dpi), opts);
     if (!drawDC(dc, bounds, box, frame, opts, View::Preview))
         FillRect(dc, &bounds, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
 }
@@ -691,7 +704,7 @@ struct OverlayCanvas {
         blendSpan(dst, n, src);
     }
 
-    void line(Point a, Point b, Color color, float width, bool) const {
+    void line(Point a, Point b, Color color, float width, bool, bool capsOnly=false) const {
         if (color.a <= 0) return;
         // Integer coordinates represent pixel centers in this calculation.
         const float x0 = std::min(a.x, b.x) - origin.x - .5f;
@@ -711,6 +724,7 @@ struct OverlayCanvas {
             // Rows along a vertical bar share the same two edges and fill.
             // Compute their coverage only once, as for a horizontal strip.
             const int bottom = dy == 0 ? std::min(last, int(std::floor(y1))) : y;
+            if (capsOnly && x0==x1 && dy==0) { y=bottom; continue; }
             auto block = [&](int x, int n, DWORD src) {
                 for (int row = y; row <= bottom; ++row)
                     span(pixels + row * w + x, n, src);
@@ -775,7 +789,13 @@ struct OverlayCanvas {
             }
 #endif
             for (int x = l; x < begin; ++x) block(x, 1, shade(x));
-            block(begin, end - begin, pack(color, unit(outer - dy)));
+            const DWORD body = pack(color, unit(outer - dy));
+            if (capsOnly && x0!=x1) {
+                const int left=std::clamp(int(std::ceil(x0)),begin,end);
+                const int right=std::clamp(int(std::floor(x1))+1,left,end);
+                block(begin,left-begin,body);
+                block(right,end-right,body);
+            } else block(begin,end-begin,body);
             for (int x = end; x < r; ++x) block(x, 1, shade(x));
             y = bottom;
         }
@@ -936,6 +956,10 @@ struct OverlayCanvas {
         }
     }
 };
+
+void paintRing(OverlayCanvas& cv, Point c, float r, const Cue& q) {
+    halo::draw(cv,c,r,q);
+}
 
 // The four samples need not be adjacent in memory. Each lane contains
 // one complete BGRA pixel. Keep stroke compositing in registers, using
@@ -1153,6 +1177,56 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
     }
 }
 
+// A live overlay is painted before either panel. Reuse its premultiplied
+// square only when the exact same cue pixels can be placed without scaling.
+// The owning layer clears this non-owning view before any write or release.
+struct CueImage {
+    const DWORD* pixels{};
+    int width{}, height{};
+    Point center{};
+    float radius{}, weight{}, scale{};
+    Options opts{};
+    std::array<float,9> levels{}, accents{};
+    int channels{};
+    bool events{};
+
+    bool matches(const Layout& box, const Frame& frame, const Options& o) const {
+        return pixels && frame.running && !frame.failed && !box.highContrast &&
+            radius==box.radius && weight==box.weight && scale==box.scale &&
+            opts==o && channels==frame.channels && events==frame.events &&
+            levels==frame.level && accents==frame.accent &&
+            box.center.x-center.x==std::floor(box.center.x-center.x) &&
+            box.center.y-center.y==std::floor(box.center.y-center.y);
+    }
+
+    void composite(DWORD* out,const DWORD* background,int x,int y,int count) const {
+        if (y<0 || y>=height || x>=width || x+count<=0) {
+            std::copy_n(background,count,out);
+            return;
+        }
+        const int begin=std::max(0,-x), end=std::min(count,width-x);
+        if (begin) std::copy_n(background,begin,out);
+        const auto* src=pixels+y*width+(x+begin);
+        int i=begin;
+#if defined(_XM_SSE_INTRINSICS_)
+        for (;i+4<=end;i+=4,src+=4) {
+            const auto b=_mm_loadu_si128(reinterpret_cast<const __m128i*>(background+i));
+            const auto a=_mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out+i),strokes::over(b,a));
+        }
+#elif defined(_XM_ARM_NEON_INTRINSICS_)
+        for (;i+4<=end;i+=4,src+=4) {
+            const auto b=vld1q_u32(reinterpret_cast<const uint32_t*>(background+i));
+            const auto a=vld1q_u32(reinterpret_cast<const uint32_t*>(src));
+            vst1q_u32(reinterpret_cast<uint32_t*>(out+i),strokes::over(b,a));
+        }
+#endif
+        for (;i<end;++i) out[i]=blendPixel(background[i],*src++);
+        if (end<count) std::copy_n(background+end,count-end,out+end);
+    }
+};
+thread_local CueImage cueImage;
+
 // UpdateLayeredWindow copies an entire surface. A ring owns just its bounding
 // square. Edges use thin, non-overlapping strips and one small neutral region.
 struct Layer {
@@ -1166,6 +1240,7 @@ struct Layer {
     ArcMap arcs;
 
     void release() {
+        if (cueImage.pixels==bits) cueImage.pixels=nullptr;
         arcs = {};
         if (previous) SelectObject(dc, previous);
         if (bitmap) DeleteObject(bitmap);
@@ -1208,11 +1283,16 @@ struct Layer {
     bool present(RECT screen, RECT region, const Layout& box, const Frame& frame, const Options& o,
                  unsigned sectors) {
         if (!resize({region.right - region.left, region.bottom - region.top})) return false;
+        if (cueImage.pixels==bits) cueImage.pixels=nullptr;
         std::fill_n(bits, static_cast<size_t>(size.cx) * size.cy, 0u);
         OverlayCanvas cv{bits, static_cast<int>(size.cx), static_cast<int>(size.cy),
                          {static_cast<float>(region.left), static_cast<float>(region.top)},
                          arcs,o.emphasis!=0,frame.channels==2};
         paintCues(cv, box, frame, o, sectors);
+        if (sectors==0x1ffu && o.style!=1 && frame.running && !frame.failed && !box.highContrast) {
+            cueImage={bits,cv.w,cv.h,{box.center.x-cv.origin.x,box.center.y-cv.origin.y},
+                      box.radius,box.weight,box.scale,o,frame.level,frame.accent,frame.channels,frame.events};
+        }
         return submit({screen.left + region.left, screen.top + region.top});
     }
     bool submit(POINT dest) {
@@ -1330,7 +1410,7 @@ struct Visual::Impl {
     // directly into an opaque bitmap using the layered overlay rasterizer.
     Layer guides, panel;
     struct GlyphPixel { unsigned index; DWORD value; };
-    struct RestoreRun { LONG start,end; };
+    struct RestoreRun { LONG start,end,y; };
     std::vector<RestoreRun> restoreRuns;
     std::vector<GlyphPixel> glyphs;
     std::wstring caption;
@@ -1408,7 +1488,7 @@ struct Visual::Impl {
             if (msg == WM_CLOSE) return 0;
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
-        if (palette) {
+        if (palette || (self->preview && msg==WM_DPICHANGED_AFTERPARENT)) {
             self->discardBackdrop();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -1523,6 +1603,7 @@ struct Visual::Impl {
         // A full image stays available for exposures and WM_PRINTCLIENT.
         // Precompute scanlines for every pixel a moving cue can reach:
         // outer arcs and arrows (or edge strips), plus the inner halo.
+        const bool shared=cueImage.matches(box,frame,opts);
         const bool full=IsRectEmpty(&cueBounds);
         if (full) {
             std::copy_n(guides.bits,count,panel.bits);
@@ -1544,9 +1625,10 @@ struct Visual::Impl {
                 right=std::min(size.cx,right);
                 if (right<=left) return;
                 const auto start=y*size.cx+left, end=y*size.cx+right;
-                if (!restoreRuns.empty() && restoreRuns.back().end>=start)
+                if (!restoreRuns.empty() && restoreRuns.back().end>=start &&
+                    (edges || restoreRuns.back().y==y))
                     restoreRuns.back().end=std::max(end,restoreRuns.back().end);
-                else restoreRuns.push_back({start,end});
+                else restoreRuns.push_back({start,end,y});
             };
             const float cx=box.center.x-.5f, cy=box.center.y-.5f;
             for (LONG y=cueBounds.top;y<cueBounds.bottom;++y) {
@@ -1574,7 +1656,7 @@ struct Visual::Impl {
                 if (edges) append(y,size.cx-band,size.cx);
                 else if (outside>0) append(y,LONG(std::floor(cx+inside)),LONG(std::ceil(cx+outside))+1);
             }
-        } else {
+        } else if (!shared) {
             for (const auto& run:restoreRuns)
                 std::copy_n(guides.bits+run.start,run.end-run.start,panel.bits+run.start);
             // Caption strokes can straddle any part of the dirty area.
@@ -1582,7 +1664,14 @@ struct Visual::Impl {
         }
         OverlayCanvas cv{panel.bits,static_cast<int>(size.cx),static_cast<int>(size.cy),{},
                          panel.arcs,opts.emphasis!=0,frame.channels==2};
-        paintCues(cv,box,frame,opts);
+        if (shared) {
+            const int x=int(cueImage.center.x-box.center.x);
+            const int y=int(cueImage.center.y-box.center.y);
+            for (const auto pixel:glyphs) panel.bits[pixel.index]=guides.bits[pixel.index];
+            for (const auto& run:restoreRuns)
+                cueImage.composite(panel.bits+run.start,guides.bits+run.start,
+                                   run.start-run.y*size.cx+x,run.y+y,run.end-run.start);
+        } else paintCues(cv,box,frame,opts);
         for (const auto pixel:glyphs)
             cv.span(panel.bits+pixel.index,1,pixel.value);
         const bool copied=BitBlt(dc,0,0,size.cx,size.cy,panel.dc,0,0,SRCCOPY)!=FALSE;

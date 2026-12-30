@@ -669,7 +669,7 @@ void Controller::paint(HDC dc) {
         const int width=mid-left-50;
         text(dc,waiting?L"Waiting":live?L"Live preview":L"Silent preview",box(left+15,109,width/2,30),pal.ink,14,600);
         text(dc,live?coverage():L"Demo only",box(left+width/2+12,109,width/2,30),pal.accent,13,600,DT_RIGHT);
-        if (!previewPanel.handle()||!IsWindowVisible(hwnd)) drawPreview(dc,preview,sample(),opts());
+        if (!previewPanel.handle()||!IsWindowVisible(hwnd)) drawPreview(dc,preview,sample(),opts(),dpi);
         if (page==0) {
             wstring hint=live?status():previewOut?L"Visual demo only. No audio capture.":
                 p().application?L"App capture includes child processes.":L"";
@@ -1014,7 +1014,7 @@ LRESULT Controller::handle(UINT msg,WPARAM w,LPARAM l) {
         PAINTSTRUCT ps{};
         HDC out=BeginPaint(hwnd,&ps);
         if (ps.rcPaint.right>ps.rcPaint.left && ps.rcPaint.bottom>ps.rcPaint.top) {
-            if (page<2 && EqualRect(&ps.rcPaint,&preview)) drawPreview(out,preview,sample(),opts());
+            if (page<2 && EqualRect(&ps.rcPaint,&preview)) drawPreview(out,preview,sample(),opts(),dpi);
             else {
                 RECT rc{}; GetClientRect(hwnd,&rc);
                 auto dc=CreateCompatibleDC(out);

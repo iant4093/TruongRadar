@@ -36,6 +36,6 @@ private:
 };
 
 // The caller provides the caption and labels. No audio access is involved.
-void drawPreview(HDC dc, RECT bounds, const Frame&, const Options&);
+void drawPreview(HDC dc, RECT bounds, const Frame&, const Options&, UINT dpi=96);
 
 } // namespace radar
