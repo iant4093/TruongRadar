@@ -126,31 +126,59 @@ jobs:
               $rows
             }
           }
-          foreach ($response in 3,4) {
-            $csv = & $exe 15 60 1 0 0 1 $response 2 1080
+          function Measure-PacedCase($channels, $preview, $destination, $style, $response) {
+            $csv = & $exe 15 60 1 $preview $destination $style $response $channels 1080
             if ($LASTEXITCODE) { throw "Timed run failed" }
             $paced = $csv | ConvertFrom-Csv
-            if ($paced.timing -ne 'paced') { throw "Missing timed run" }
-            $results += $paced
+            if (@($paced).Count -ne 1 -or $paced.timing -ne 'paced' -or $paced.hz -ne '60' -or
+                $paced.channels -ne $channels -or $paced.preview -ne $preview -or
+                $paced.destination -ne $destination -or $paced.style -ne $style -or
+                $paced.response -ne $response -or $paced.seconds -ne '15' -or $paced.frames -ne '900' -or
+                [double]$paced.elapsed_ms -le 0 -or [double]$paced.mean_draw_ms -le 0) {
+              throw "Incomplete timed run for $channels channels, style $style, response $response"
+            }
+            $observed = 1000 * [int]$paced.frames / [double]$paced.elapsed_ms
+            if ([math]::Abs([double]$paced.hz_observed - $observed) -gt 0.01 -or
+                $paced.submit_over_budget -notmatch '^\d+$' -or [int]$paced.submit_over_budget -gt 900 -or
+                $paced.gaps_over_1_5_frames -notmatch '^\d+$' -or [int]$paced.gaps_over_1_5_frames -gt 900) {
+              throw "Invalid frame timing counters"
+            }
+            $paced
           }
-          # Keep the original stereo checks and also time the two heaviest
-          # 7.1 presentations at full refresh with all three views active.
-          foreach ($response in 0,4) {
-            $csv = & $exe 15 60 1 1 2 0 $response 8 1080
-            if ($LASTEXITCODE) { throw "Timed surround run failed" }
-            $paced = $csv | ConvertFrom-Csv
-            if ($paced.timing -ne 'paced' -or $paced.preview -ne '1' -or
-                $paced.channels -ne '8' -or $paced.destination -ne '2') { throw "Missing timed surround run" }
-            $results += $paced
+          foreach ($response in 3,4) {
+            $results += Measure-PacedCase 2 0 0 1 $response
           }
+          # Full 7.1 matrix with overlay, companion and preview all active.
+          foreach ($style in 0,1,2) {
+            foreach ($response in 0,1,2,3,4) {
+              $results += Measure-PacedCase 8 1 2 $style $response
+            }
+          }
+          if ($results.Count -ne 737) { throw "Incomplete benchmark matrix" }
           $results | Select-Object @{n='logical_processors';e={$cores}},* |
             Export-Csv -NoTypeInformation -Path performance.csv
-          "Hosted Windows runner with $cores logical processors. Replay projects process CPU at the target rate. Timed stereo uses Clear side and New sounds on screen edges. Timed 7.1 uses Balanced and New sounds with arcs on all three views. All use synthetic audio and offscreen drawing." >> $env:GITHUB_STEP_SUMMARY
+          "Hosted Windows runner with $cores logical processors. Replay projects process CPU at the target rate. Timed stereo uses only the overlay. Timed 7.1 covers all styles and responses with the overlay, companion and preview open. All use synthetic audio and offscreen drawing." >> $env:GITHUB_STEP_SUMMARY
           foreach ($group in ($results | Group-Object timing,response)) {
             $high = $group.Group | Sort-Object { [double]$_.cpu_pct } -Descending | Select-Object -First 1
             $late = ($group.Group | Measure-Object submit_over_budget -Sum).Sum
             "- $($group.Name) ran $($group.Count) cases. Highest average CPU $($high.cpu_pct)%. Submissions over budget $late." >> $env:GITHUB_STEP_SUMMARY
           }
+          $styles = 'Arcs','Edges','Mini'
+          $responses = 'Balanced','Quiet','Continuous','Clear side','New sounds'
+          @(
+            ''
+            'Timed runs use 900 frames at 60 Hz. Windows process CPU can miss short bursts. Wall % measures time outside the blocking call across logical processors and includes scheduling delays. Wait cycles cover the timer and message loop on the drawing thread.'
+            ''
+            '|Channels|Style|Response|CPU %|Wall %|Mcycles/frame|Wait Mcycles/frame|Mean draw ms|p95 draw ms|p95 gap ms|Hz|Late draws|Gaps >25 ms|'
+            '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
+            foreach ($row in ($results | Where-Object timing -eq 'paced')) {
+              $cells = $row.channels, $styles[[int]$row.style], $responses[[int]$row.response],
+                $row.cpu_pct, $row.outside_wait_wall_pct, $row.mcycles_per_frame, $row.wait_mcycles_per_frame,
+                $row.mean_draw_ms, $row.p95_ms, $row.p95_gap_ms, $row.hz_observed, $row.submit_over_budget,
+                $row.gaps_over_1_5_frames
+              '|' + ($cells -join '|') + '|'
+            }
+          ) >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'workflow_dispatch' && inputs.benchmark
         with:

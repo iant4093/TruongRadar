@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <numeric>
 #include <vector>
 #include <roapi.h>
 
@@ -32,6 +33,11 @@ ULONGLONG cycles() {
     require(QueryProcessCycleTime(GetCurrentProcess(),&total)!=FALSE);
     return total;
 }
+ULONGLONG threadCycles() {
+    ULONGLONG total{};
+    require(QueryThreadCycleTime(GetCurrentThread(),&total)!=FALSE);
+    return total;
+}
 double milliseconds(Clock::duration d) {
     return std::chrono::duration<double,std::milli>(d).count();
 }
@@ -45,10 +51,12 @@ void checkBounds() {
         return TRUE;
     },0);
 }
-void wait(Cadence& cadence) {
+void wait(Cadence& cadence,Clock::duration& inWait) {
     const HANDLE timer=cadence.handle();
     for (;;) {
+        const auto begin=Clock::now();
         const auto wake=MsgWaitForMultipleObjectsEx(1,&timer,3000,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        inWait+=Clock::now()-begin;
         if (wake==WAIT_OBJECT_0) break;
         require(wake==WAIT_OBJECT_0+1);
         pump();
@@ -152,11 +160,20 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
     auto cpu=cpuTime();
     auto workCycles=cycles();
     const auto start=Clock::now();
-    int late=0;
+    int late=0,longGaps=0;
+    Clock::duration inWait{};
+    ULONGLONG waitCycles{};
     for (int i=0;i<count;++i) {
-        if (paced) wait(cadence);
+        if (paced) {
+            // Count thread cycles for wakeup, message dispatch and rearming.
+            // The thread is asleep for most of the wall interval.
+            const auto before=threadCycles();
+            wait(cadence,inWait);
+            waitCycles+=threadCycles()-before;
+        }
         const auto begin=Clock::now();
         gap[i]=milliseconds(begin-previous);
+        if (paced && gap[i]>1500./hz) ++longGaps;
         previous=begin;
         draw();
         wall[i]=milliseconds(Clock::now()-begin);
@@ -166,16 +183,23 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
     workCycles=cycles()-workCycles;
     cpu=cpuTime()-cpu;
     checkBounds();
+    const auto mean=std::accumulate(wall.begin(),wall.end(),0.)/count;
     std::sort(wall.begin(),wall.end());
     std::sort(gap.begin(),gap.end());
     const double active=paced?elapsed:count*1000./hz;
     // Unpaced replay reports CPU per frame projected to the target rate.
     // Paced runs use the measured wall interval, including waits.
-    std::printf("%s,%d,%d,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%d,%ld,%d,%d,%d\n",
+    // Outside-wait wall time also counts preemption on this thread, but
+    // excludes work inside the blocking API and on other threads. Keep
+    // this diagnostic separate from process CPU and unscaled cycle counts.
+    const auto outside=elapsed-milliseconds(inWait);
+    std::printf("%s,%d,%d,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%d,%ld,%d,%d,%d,"
+                "%d,%.4f,%.4f,%.4f,%.4f,%.4f,%d\n",
         paced?"paced":"replay",hz,channels,dest,style,mode,preview?1:0,
         cpu*100./(active*cpus),workCycles/1.e6/count,wall[count/2],wall[count*95/100],
         gap[count*95/100],1000.*count/elapsed,late,area.bottom-area.top,large?1:0,seconds,
-        work.window.usesBitmapPanel()+work.preview.usesBitmapPanel());
+        work.window.usesBitmapPanel()+work.preview.usesBitmapPanel(),
+        count,elapsed,cpu,mean,outside*100./(active*cpus),waitCycles/1.e6/count,longGaps);
     std::fflush(stdout);
 }
 }
@@ -199,7 +223,9 @@ int wmain(int argc,wchar_t** argv) {
     const LONG left=GetSystemMetrics(SM_XVIRTUALSCREEN)+GetSystemMetrics(SM_CXVIRTUALSCREEN)+512;
     RECT area{left,0,left+height*16/9,height};
     require(!MonitorFromRect(&area,MONITOR_DEFAULTTONULL));
-    std::puts("timing,hz,channels,destination,style,response,preview,cpu_pct,mcycles_per_frame,median_ms,p95_ms,p95_gap_ms,hz_observed,submit_over_budget,height,large,seconds,bitmap_panels");
+    std::puts("timing,hz,channels,destination,style,response,preview,cpu_pct,mcycles_per_frame,"
+              "median_ms,p95_ms,p95_gap_ms,hz_observed,submit_over_budget,height,large,seconds,bitmap_panels,"
+              "frames,elapsed_ms,cpu_ms,mean_draw_ms,outside_wait_wall_pct,wait_mcycles_per_frame,gaps_over_1_5_frames");
     for (int count : {1,2,6,8}) if (!channels||count==channels)
         for (int d : {0,1,2}) if (destination<0||d==destination)
             for (int s : {0,1,2}) if (style<0||s==style)

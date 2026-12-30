@@ -210,7 +210,7 @@ class Analyzer {
     // mask the next attack. Keep the low point of an 8–24 ms dip for the
     // next three comparisons, without rearming a steady tone on a rebound.
     struct StereoDip {
-        float low{}, before{};
+        float low{}, before{}, fallThreshold{};
         unsigned remaining{}, falling{};
         bool follow(float previous, float current, float reference) noexcept {
             if (16.f*previous<reference) {
@@ -222,9 +222,16 @@ class Analyzer {
             // no low hop at all. Count only the current 8 ms contribution
             // to the 16 ms window. Doubling a partial attack can delay
             // real reversals near the end of a hop.
-            if (2.f*previous>=reference && 3.f*current<reference) falling=3;
+            // A 3 dB cut can already hide one half of a centered attack.
+            // Keep the pre-cut threshold while the two windows overlap.
+            // The reference starts decaying on the very first comparison.
+            const float threshold=.5f*reference;
+            if (previous>=threshold && current<threshold) {
+                falling=3;
+                fallThreshold=threshold;
+            }
             else if (falling) --falling;
-            return falling && 3.f*current<reference;
+            return falling && current<fallThreshold;
         }
     };
     std::array<StereoDip,2> stereoDip{};
