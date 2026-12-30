@@ -595,15 +595,16 @@ void overlayPixelTests(HWND owner, LONG left, bool large) {
     check(blank(), "failed input clears all strips");
 }
 
-void clearSideOverlayTests(HWND owner, LONG left) {
+void stereoOverlayTests(HWND owner, LONG left) {
     const RECT area{left, 0, left + width, height};
+    check(!MonitorFromRect(&area, MONITOR_DEFAULTTONULL), "stereo overlay test is offscreen");
     Image image;
     Profile profile;
-    profile.mode = 3;
     profile.trail = 700;
     profile.gain = 250;
-    profile.view.emphasis = 3;
     for (int style : {0, 1, 2}) {
+        profile.mode = 3;
+        profile.view.emphasis = 3;
         profile.view.style = style;
         Visual overlay;
         overlay.show(owner, area, false, profile.view);
@@ -616,22 +617,28 @@ void clearSideOverlayTests(HWND owner, LONG left) {
         neutral.level[8] = 1.f;
         overlay.update(neutral, profile.view, profile.coverage);
         overlayPixels(image, area);
-        int lo = width, hi = -1;
+        int lo = width, hi = -1, top = height, bottom = -1;
         for (int i = 0; i < width * height; ++i) {
             if (!(image.data[i] >> 24)) continue;
             lo = std::min(lo, i % width);
             hi = std::max(hi, i % width);
+            top = std::min(top, i / width);
+            bottom = std::max(bottom, i / width);
         }
         check(hi > lo, "visible center reference");
         const int center = (lo + hi + 1) / 2;
+        const double centerY = (top + bottom) * .5;
         audio::Analyzer analyzer(48000, 2, 3);
         Envelope envelope;
         uint64_t now = 0;
-        auto submit = [&](float l, float r) {
-            const float pair[]{l, r};
+        auto feed = [&](float l, float r) {
             audio::Cues current, peaks;
-            for (int i = 0; i < 768; ++i)
+            for (int i = 0; i < 768; ++i) {
+                // New sounds uses a 1 kHz square wave with 16 whole cycles per draw.
+                const float sign = profile.mode == 4 && i % 48 >= 24 ? -1.f : 1.f;
+                const float pair[]{l * sign, r * sign};
                 if (analyzer.push(pair, profile.mode, current)) peaks.include(current);
+            }
             Frame input;
             input.running = true;
             input.channels = 2;
@@ -639,7 +646,11 @@ void clearSideOverlayTests(HWND owner, LONG left) {
             input.level = peaks.level;
             input.accent = peaks.accent;
             input.side = peaks.side;
-            overlay.update(envelope.update(input, profile, now += 16), profile.view, profile.coverage);
+            return envelope.update(input, profile, now += 16);
+        };
+        auto submit = [&](float l, float r, int blocks = 1) {
+            while (--blocks > 0) feed(l, r);
+            overlay.update(feed(l, r), profile.view, profile.coverage);
             overlayPixels(image, area);
             int illuminated = 0;
             for (int i = 0; i < width * height; ++i)
@@ -652,8 +663,22 @@ void clearSideOverlayTests(HWND owner, LONG left) {
         submit(.25f, .25f); // the first overlapping 16 ms window still contains the right cue
         check(submit(.25f, .25f) == 0, "equal stereo clears the old direction despite gain and persistence");
         check(submit(.28f, .25f) == 0, "a small imbalance stays dark");
+
+        profile.mode = 4;
+        profile.view.emphasis = 0;
+        analyzer.reset();
+        analyzer.setDetection(profile.detection);
+        envelope = {};
+        check(submit(.4f, 0) == 1, "left onset lights only the left side");
+        checkMarker(image, center, centerY, -1, 0);
+        // Advance the full analysis and trail clock by 800 ms without sleeping.
+        check(submit(.4f, 0, 50) == 0, "steady left sound fades to transparent");
+        check(submit(.4f, .12f) == 2, "quieter right onset stands out over steady left sound");
+        checkMarker(image, center, centerY, 1, 0);
+        check(submit(0, 0, 50) == 0, "silence clears all event pixels");
+        check(submit(.4f, .4f) == 0, "a centered onset leaves the entire overlay transparent");
     }
-    std::puts("PASS  Clear side PCM to overlay pixels across all three styles");
+    std::puts("PASS  Clear side and New sounds PCM to overlay pixels across all three styles");
 }
 
 // WM_PRINTCLIENT uses the CPU path even on systems with graphics acceleration.
@@ -810,7 +835,7 @@ void windowTests() {
     const LONG left = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 40;
     const RECT virtualBounds{left, 0, left + 1920, 1080};
     for (bool large : {false, true}) overlayPixelTests(owner, left, large);
-    clearSideOverlayTests(owner, left);
+    stereoOverlayTests(owner, left);
     eventSnapshots(owner, left);
     statusTests(owner, virtualBounds);
     Frame frame;
