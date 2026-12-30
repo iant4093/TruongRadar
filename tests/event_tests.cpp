@@ -7,7 +7,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <mutex>
 #include <numbers>
 #include <vector>
 
@@ -40,7 +39,12 @@ unsigned directions(const Frame& frame) {
 struct Scene {
     audio::Analyzer analyzer;
     audio::CueBuffer worker, shared;
-    std::mutex gate;
+    // Exercise a busy UI handoff without a scheduling race.
+    struct Gate {
+        bool busy = false;
+        bool try_lock() const { return !busy; }
+        void unlock() const {}
+    } gate;
     Frame source;
     Profile profile;
     Envelope envelope;
@@ -56,23 +60,33 @@ struct Scene {
         profile.application = false;
     }
 
-    Frame draw(unsigned frames, auto generate) {
+    uint64_t clockMs() const { return 1000ull + elapsed * 1000ull / rate; }
+
+    void packet(unsigned frames, auto generate) {
+        analyzer.setDetection(profile.detection);
         std::vector<float> pcm(frames * source.channels);
         for (unsigned i = 0; i < frames; ++i)
             generate(elapsed + i, pcm.data() + i * source.channels);
         elapsed += frames;
-        const auto now = 1000ull + elapsed * 1000ull / rate;
         audio::Cues current, peaks;
         if (analyzer.consume(reinterpret_cast<const unsigned char*>(pcm.data()), frames,
                              audio::Encoding::F32, sizeof(float), profile.mode, current, peaks))
-            worker.append(current, peaks, now);
+            worker.append(current, peaks, clockMs());
         worker.tryPublish(gate, shared);
+    }
+
+    Frame take(uint64_t now) {
         const auto reading = shared.take(now);
         source.level = reading.level;
         source.accent = reading.accent;
         source.side = reading.side;
         source.discontinuities = shared.discontinuities;
         return envelope.update(source, profile, now);
+    }
+
+    Frame draw(unsigned frames, auto generate) {
+        packet(frames, generate);
+        return take(clockMs());
     }
 };
 
@@ -101,6 +115,77 @@ void mixedAudio() {
                 check(seen == (bed == 0 ? right : left), "quiet new cue wins over a louder steady sound");
         }
     }
+}
+
+void afterSilence() {
+    for (unsigned side : {0u, 1u}) {
+        for (bool centered : {false, true}) {
+            Scene scene;
+            scene.profile.trail = 0;
+            // A loud tone settles on one side. Leave 40 ms of silence, then
+            // repeat the same frequency at a much lower level on one or both.
+            const auto input = [=](unsigned t, float* pair) {
+                if (t < 25 * hop) pair[side] = .4f * tone(t, 2000);
+                if (t >= 30 * hop) {
+                    pair[side] = .08f * tone(t, 2000);
+                    if (centered) pair[1 - side] = pair[side];
+                }
+            };
+            for (int i = 0; i < 30; ++i) scene.draw(hop, input);
+            unsigned seen = 0;
+            for (int i = 0; i < 3; ++i) seen |= directions(scene.draw(hop, input));
+            if (centered)
+                check(!seen, "old one-sided tone cannot bias a centered hit after silence");
+            else
+                check(seen == (side ? right : left), "quieter repeat survives a louder previous tone");
+        }
+    }
+}
+
+void detectionBeforeAggregation() {
+    for (int detection : {0, 1, 2}) {
+        for (float peak : {.003f, .009f}) {
+            // Two opposite onsets within a single 30 Hz draw. The second
+            // clears only Sensitive at .003 and Standard or Sensitive at .009.
+            const auto input = [=](unsigned t, float* pair) {
+                if (t < hop) pair[0] = .3f * tone(t, 2000);
+                if (t >= 2 * hop) pair[1] = peak * tone(t, 2000);
+            };
+            const unsigned expected = detection >= (peak < .005f ? 2 : 1) ? right : left;
+            Scene batch;
+            batch.profile.detection = detection;
+            check(directions(batch.draw(4 * hop, input)) == expected,
+                  "a subthreshold hit cannot erase a valid cue within one packet");
+
+            Scene delayed;
+            delayed.profile.detection = detection;
+            delayed.gate.busy = true;
+            delayed.packet(2 * hop, input);
+            check(delayed.worker.waiting() && !delayed.shared.waiting(), "first event deferred by busy UI");
+            delayed.gate.busy = false;
+            check(directions(delayed.draw(2 * hop, input)) == expected,
+                  "the same cue wins across a delayed handoff");
+        }
+    }
+}
+
+void oneShot() {
+    // In speaker map coverage the raw current level could restart a marker
+    // even if the lateral winner was correctly cleared between UI draws.
+    Scene scene(8, 0x63f, 1);
+    scene.profile.trail = 60;
+    auto pulse = [](unsigned t, float* data) { data[6] = .3f * tone(t, 2000); };
+    check(directions(scene.draw(hop, pulse)) == left, "isolated marker is visible");
+    const auto start = scene.clockMs();
+    check(directions(scene.take(start + 16)) == left, "marker survives a draw without new audio");
+    check(!directions(scene.take(start + 60)), "cached reading cannot restart a spent marker");
+
+    Scene late;
+    late.gate.busy = true;
+    late.packet(hop, [](unsigned t, float* data) { data[0] = .3f * tone(t, 2000); });
+    late.gate.busy = false;
+    late.worker.tryPublish(late.gate, late.shared);
+    check(!directions(late.take(late.clockMs() + 70)), "delayed handoff cannot revive an expired onset");
 }
 
 void transitions() {
@@ -178,6 +263,9 @@ void cadence(unsigned hz) {
 
 int wmain() {
     mixedAudio();
+    afterSilence();
+    detectionBeforeAggregation();
+    oneShot();
     transitions();
     routing();
     cadence(30);

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <vector>
 
@@ -658,6 +659,73 @@ void panelPixelTests(Visual& panel, bool caption) {
     }
 }
 
+// Optional snapshots use the same isolated, premultiplied overlay pixels as
+// the assertions above. No game, audio device or desktop capture is involved.
+void eventSnapshots(HWND owner, LONG left) {
+    constexpr auto variable = L"TRUONGRADAR_SNAPSHOT_DIR";
+    const auto length = GetEnvironmentVariableW(variable, nullptr, 0);
+    if (!length) return;
+    std::vector<wchar_t> value(length);
+    check(GetEnvironmentVariableW(variable, value.data(), length) == length - 1, "read snapshot folder");
+    const std::filesystem::path folder(value.data());
+    check(std::filesystem::is_directory(folder), "snapshot folder exists");
+    const RECT area{left, 0, left + width, height};
+    check(!MonitorFromRect(&area, MONITOR_DEFAULTTONULL), "snapshots stay offscreen");
+    Image image;
+    auto save = [&](const wchar_t* name, int style, int primary, int secondary = -1) {
+        Options opts;
+        opts.style = style;
+        Frame frame;
+        frame.running = frame.events = true;
+        frame.channels = secondary < 0 ? 2 : 8;
+        frame.mask = secondary < 0 ? 3 : 0x63f;
+        frame.level[primary] = .91f;
+        frame.accent[primary] = .78f;
+        if (secondary >= 0) {
+            frame.level[secondary] = .57f;
+            frame.accent[secondary] = .32f;
+        }
+        Visual overlay;
+        overlay.show(owner, area, false, opts);
+        overlay.update(frame, opts, secondary < 0 ? 0 : 1);
+        overlayPixels(image, area);
+        check(std::any_of(image.data, image.data + width * height, [](DWORD p) { return p >> 24; }),
+              "nonempty snapshot");
+
+        BITMAPINFOHEADER info{};
+        info.biSize = sizeof(info);
+        info.biWidth = width;
+        info.biHeight = height;
+        info.biPlanes = 1;
+        info.biBitCount = 32;
+        info.biCompression = BI_RGB;
+        info.biSizeImage = width * height * sizeof(DWORD);
+        BITMAPFILEHEADER header{};
+        header.bfType = 0x4d42;
+        header.bfOffBits = sizeof(header) + sizeof(info);
+        header.bfSize = header.bfOffBits + info.biSizeImage;
+        std::ofstream file(folder / name, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        file.write(reinterpret_cast<const char*>(&info), sizeof(info));
+        // Composite onto #181818 and write opaque BGRA rows bottom to top.
+        DWORD row[width];
+        for (int y = height - 1; y >= 0; --y) {
+            for (int x = 0; x < width; ++x) {
+                const DWORD p = image.data[y * width + x];
+                const DWORD gray = ((255 - (p >> 24)) * 24 + 127) / 255;
+                row[x] = 0xff000000u | ((p & 0xffffffu) + gray * 0x010101u);
+            }
+            file.write(reinterpret_cast<const char*>(row), sizeof(row));
+        }
+        file.close();
+        check(file.good(), "write event snapshot");
+    };
+    save(L"event-arcs.bmp", 0, 7);
+    save(L"event-edges.bmp", 1, 7);
+    save(L"event-mini.bmp", 2, 6, 3);
+    save(L"event-surround.bmp", 0, 0, 4);
+}
+
 void windowTests() {
     HWND owner = CreateWindowExW(0, L"STATIC", L"Test owner", 0, 0, 0, 1, 1, HWND_MESSAGE,
                                  nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -668,6 +736,7 @@ void windowTests() {
     const RECT virtualBounds{left, 0, left + 1920, 1080};
     for (bool large : {false, true}) overlayPixelTests(owner, left, large);
     clearSideOverlayTests(owner, left);
+    eventSnapshots(owner, left);
     statusTests(owner, virtualBounds);
     Frame frame;
     frame.running = true;

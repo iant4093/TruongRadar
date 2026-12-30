@@ -552,6 +552,12 @@ void responseRevisions() {
     expect(3, 2); expect(4, 3);
     expect(0, 4); expect(4, 5);
     expect(5, 5); expect(-1, 6);
+    capture.setMode(4,2);
+    check(capture.frame().discontinuities==7, "enable sensitive detection");
+    capture.setMode(4,0);
+    check(capture.frame().discontinuities==8, "changing detection clears older readings");
+    capture.setMode(4,0);
+    check(capture.frame().discontinuities==8, "unchanged detection keeps current readings");
 }
 
 void appMatching() {

@@ -64,7 +64,21 @@ jobs:
           if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne $env:TARGET_ARCH) {
             throw "Expected a native Windows $env:TARGET_ARCH runner."
           }
+          $env:TRUONGRADAR_SNAPSHOT_DIR = (New-Item -ItemType Directory -Force -Path build/overlay-samples).FullName
           ./build.ps1 -Arch $env:TARGET_ARCH -Test
+          Add-Type -AssemblyName System.Drawing
+          foreach ($sample in 'arcs','edges','mini','surround') {
+            $file = Join-Path $env:TRUONGRADAR_SNAPSHOT_DIR "event-$sample"
+            $bitmap = [Drawing.Bitmap]::FromFile("$file.bmp")
+            try { $bitmap.Save("$file.png",[Drawing.Imaging.ImageFormat]::Png) }
+            finally { $bitmap.Dispose() }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: overlay-samples-${{ matrix.arch }}
+          path: build/overlay-samples/*.png
+          if-no-files-found: error
+          retention-days: 14
       - name: Compare the default and bitmap panel paths on the same runner
         if: github.event_name == 'workflow_dispatch' && inputs.benchmark
         run: |

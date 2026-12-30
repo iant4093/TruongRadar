@@ -270,9 +270,10 @@ std::optional<App> matchApp(const std::wstring& identity) {
 struct Capture::State {
     Handle cancel{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     std::thread worker;
-    // Low three bits select the response. Higher bits distinguish even a
-    // round trip to the same response between two capture callbacks.
+    // Response and detection are published together. Higher bits distinguish
+    // even a round trip to the same settings between two capture callbacks.
     static constexpr uint64_t modeMask = 7;
+    static constexpr uint64_t settingsMask = 31;
     std::atomic<uint64_t> mode{};
     std::mutex lock;
     Frame snapshot;
@@ -325,6 +326,7 @@ struct Capture::State {
         queued.revision = mode.load(std::memory_order_relaxed);
         ULONGLONG lastPacket = 0;
         int preset = static_cast<int>(queued.revision & modeMask);
+        analyzer.setDetection(static_cast<int>((queued.revision >> 3) & 3u));
         constexpr DWORD tailWait = 20, idleWait = 100;
         const auto idle = [&](bool waited) {
             const auto age = GetTickCount64() - lastPacket;
@@ -398,7 +400,8 @@ struct Capture::State {
                 const bool stale = start && now - start > 1200000;
                 const auto nextMode = mode.load(std::memory_order_relaxed);
                 if (queued.revision != nextMode) {
-                    analyzer.reset();
+                    if ((nextMode & modeMask)!=static_cast<uint64_t>(preset)) analyzer.reset();
+                    analyzer.setDetection(static_cast<int>((nextMode >> 3) & 3u));
                     queued = {};
                     queued.revision = nextMode;
                     preset = static_cast<int>(nextMode & modeMask);
@@ -549,12 +552,13 @@ void Capture::stop() {
     state->status(L"Paused");
 }
 
-void Capture::setMode(int mode) {
-    const auto choice = static_cast<uint64_t>(std::clamp(mode, 0, 4));
+void Capture::setMode(int mode, int detection) {
+    auto choice = static_cast<uint64_t>(std::clamp(mode, 0, 4));
+    if (choice==4) choice|=static_cast<uint64_t>(std::clamp(detection,0,2))<<3;
     std::lock_guard guard(state->lock);
     const auto old = state->mode.load(std::memory_order_relaxed);
-    if ((old & State::modeMask) == choice) return;
-    const auto next = ((old & ~State::modeMask) + (State::modeMask + 1)) | choice;
+    if ((old & State::settingsMask) == choice) return;
+    const auto next = ((old & ~State::settingsMask) + (State::settingsMask + 1)) | choice;
     state->shared.discontinuity();
     state->shared.revision = next;
     state->mode.store(next, std::memory_order_relaxed);

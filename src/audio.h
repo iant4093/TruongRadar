@@ -34,7 +34,7 @@ public:
     // a playback endpoint. A stale/incomplete selection always fails closed.
     void start(std::wstring deviceId, DWORD pid, ULONGLONG expected = 0);
     void stop();
-    void setMode(int mode);
+    void setMode(int mode, int detection=1);
     Frame frame();
 
 private:

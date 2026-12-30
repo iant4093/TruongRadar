@@ -63,8 +63,7 @@ inline bool applyProfileCoverage(Frame& f, const Profile& p) {
     if (f.events) {
         // The detection setting gates the measured increase, independently
         // of how large the player prefers the displayed markers to be.
-        constexpr float floors[]{30.f/72.f,20.f/72.f,12.f/72.f}; // -42, -52, -60 dBFS
-        const float floor=floors[std::clamp(p.detection,0,2)];
+        const float floor=detectionFloor(p.detection);
         for (size_t i=0;i<f.level.size();++i) {
             if (f.level[i]<floor) f.level[i]=f.accent[i]=0;
         }

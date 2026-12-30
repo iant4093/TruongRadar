@@ -280,14 +280,17 @@ public:
             demoStart=GetTickCount64(); demoPause=0; playing=previewOut=true;
         } else {
             playing=false; live=true; suspended=true;
-            capture.setMode(p().mode);
+            capture.setMode(p().mode,p().detection);
         }
         displaysForRun(); timer(); tick(); tray(NIM_MODIFY);
     }
-    void setResponse(int mode) {
-        if (mode<0 || mode>=int(modes.size()) || p().mode==mode) return;
+    void setResponse(int mode, int detection=-1) {
+        if (mode<0 || mode>=int(modes.size())) return;
+        if (detection<0 || detection>=int(detectionLevels.size())) detection=p().detection;
+        if (p().mode==mode && p().detection==detection) return;
+        p().detection=detection;
         p().mode=mode;
-        capture.setMode(mode);
+        capture.setMode(mode,detection);
         envelope={};
         if (live) {
             // Clear old cues immediately, preserving the stream and its status.
@@ -781,7 +784,7 @@ void Controller::command(int id, bool shortcut) {
             list.push_back(L"");
             list.push_back(L"Cue strength  ·  "+to_wstring(p().gain)+L"%…");
             const int index=menu(id,list,p().detection);
-            if (index>=0 && index<int(detectionLevels.size())) p().detection=index;
+            if (index>=0 && index<int(detectionLevels.size())) setResponse(4,index);
             if (index!=int(list.size())-1) break;
         }
         numeric(p().gain,{25,50,65,80,90,100,110,125,150,175,200,250},L"%");

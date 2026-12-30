@@ -4,6 +4,12 @@
 #include <array>
 
 namespace radar {
+// Normalized on the same -72 to 0 dBFS scale as the measured increases.
+inline float detectionFloor(int detection) noexcept {
+    constexpr float floors[]{30.f/72.f,20.f/72.f,12.f/72.f}; // -42, -52, -60 dBFS
+    return floors[std::clamp(detection,0,2)];
+}
+
 // A decision from one analysis window. Never infer a lead by comparing
 // independent peak holds, which can have come from different sounds.
 struct SideCue {

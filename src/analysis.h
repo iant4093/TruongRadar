@@ -186,6 +186,7 @@ class Analyzer {
     unsigned channels, hop, sampleRate, count = 0;
     uint64_t expectedStart = 0;
     SideHistory sideHistory;
+    float eventFloor=detectionFloor(1);
     bool tailRead = false;
     float lowRate, highRate;
 
@@ -315,6 +316,10 @@ class Analyzer {
             auto& base=backgroundPower[i];
             const float total=(c.sums[3]+c.previous[3])*scale;
             result.hasAudio |= total>6.31e-8f;
+            // A full silent window ends this channel's background. Otherwise
+            // a loud sound before a gap can make the next centered hit appear
+            // stronger on the other side.
+            if (total<=6.31e-8f) base={};
             float increase=0, onset=0;
             // Three frequency bands plus full range. The full-range cap
             // prevents a filter's residual ringing becoming a new sound.
@@ -334,12 +339,15 @@ class Analyzer {
             // falls below the relative gate on a loud bed of background sound.
             change[index]=std::max(change[index],level(std::min(total,increase)));
             onset=std::min(onset,total);
-            if (onset>=minimum) {
-                result.level[index]=std::max(result.level[index],level(onset));
+            const float strength=onset>=minimum ? level(onset) : 0.f;
+            // Discard sub-threshold events before merging successive hops,
+            // so a quieter, later change cannot erase an earlier winner.
+            if (strength>=eventFloor) {
+                result.level[index]=std::max(result.level[index],strength);
                 result.accent[index]=1.f;
             }
         }
-        result.side=clearSide(result.level,result.accent,&sideHistory,12.f/72.f,&change);
+        result.side=clearSide(result.level,result.accent,&sideHistory,eventFloor,&change);
     }
 
     // A shared -72 to 0 dBFS range keeps a quiet side quiet even during a loud
@@ -389,6 +397,12 @@ public:
         highRate = 1.f - std::exp(-2400.f * radians);
         for (unsigned i = 0; i < channels; ++i)
             positions[i] = sector(channels, mask, i);
+    }
+
+    void setDetection(int value) noexcept {
+        const auto next=detectionFloor(value);
+        if (next!=eventFloor) sideHistory={};
+        eventFloor=next;
     }
 
     void reset() noexcept {
