@@ -12,6 +12,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <numbers>
 #include <utility>
 #include <vector>
@@ -547,6 +548,57 @@ void remember(RECT bounds, UINT dpi) {
     } catch (...) { /* Display teardown must still complete. */ }
 }
 
+// Store only the annulus that the moving arcs can reach. Pixel angles and
+// radial offsets are stationary even as span, width, glow and colors change.
+// Each row omits the gap in the middle of the ring. A miss (including a
+// different sector at the same pixel) always uses the original calculation.
+struct ArcMap {
+    struct Sample { float axis = 99.f, theta{}, error{}; };
+    struct Row {
+        int left, right, gapStart, gapEnd, base;
+        Sample* at(Sample* pixels, int x) const {
+            if (x < left || x >= right || (x >= gapStart && x < gapEnd)) return nullptr;
+            return pixels + (base + x - left - (x >= gapEnd ? gapEnd - gapStart : 0));
+        }
+    };
+    std::unique_ptr<Row[]> rows;
+    std::unique_ptr<Sample[]> pixels;
+    float cx{}, cy{}, radius = -1.f, pad{};
+    int first{}, last{};
+
+    void prepare(float x, float y, const Layout& box) {
+        const float margin = std::max(.58f * box.weight, 1.5f * box.scale)
+                           + 5.f * std::max(1.f, box.scale) + 1.f;
+        if (cx == x && cy == y && radius == box.radius && pad == margin) return;
+        cx = x;
+        cy = y;
+        radius = box.radius;
+        pad = margin;
+        rows.reset();
+        pixels.reset();
+        // Cap memory per drawing surface. Oversized views and allocation
+        // failures use the same uncached, fully antialiased rasterizer.
+        const float outer = radius + pad, inner = std::max(0.f, radius - pad);
+        if (outer > 512.f) return;
+        first = int(std::floor(cy - outer));
+        last = int(std::ceil(cy + outer));
+        rows.reset(new (std::nothrow) Row[last - first + 1]);
+        if (!rows) return;
+        int count = 0;
+        for (int i = first; i <= last; ++i) {
+            const float dy = i - cy;
+            const float farX = std::sqrt(std::max(0.f, outer * outer - dy * dy));
+            const float nearX = std::sqrt(std::max(0.f, inner * inner - dy * dy));
+            const int left = int(std::floor(cx - farX)), right = int(std::ceil(cx + farX)) + 1;
+            const int gapStart = int(std::ceil(cx - nearX));
+            const int gapEnd = std::max(gapStart, int(std::floor(cx + nearX)));
+            rows[i - first] = {left, right, gapStart, gapEnd, count};
+            count += right - left - (gapEnd - gapStart);
+        }
+        if (count <= 65536) pixels.reset(new (std::nothrow) Sample[count]);
+    }
+};
+
 // Write into the layered window's existing premultiplied DIB to avoid
 // Direct2D software path construction and DC copies on each submission.
 // All three views share cue selection, placement, widths and palette.
@@ -554,6 +606,7 @@ struct OverlayCanvas {
     DWORD* pixels;
     int w, h;
     Point origin;
+    ArcMap& arcs;
 
     static DWORD pack(Color c, float coverage = 1.f) {
         const float a = c.a * coverage * 255.f;
@@ -686,8 +739,13 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
     const DWORD glow = cv.pack(q.glow), keyline = cv.pack(q.keyline);
     const DWORD highlight = cv.pack(q.highlight), fill = cv.pack(q.fill);
     const float taper = 3.28f * width / (radius * half);
-    const float maxReach = reach * std::sqrt(1.f + taper * taper);
+    const float tipScale = std::sqrt(1.f + taper * taper);
+    const float maxReach = reach * tipScale;
+    cv.arcs.prepare(cx, cy, box);
+    auto* samples = cv.arcs.pixels.get();
     for (int y = top; y <= bottom; ++y) {
+        const auto* row = samples && y >= cv.arcs.first && y <= cv.arcs.last
+            ? &cv.arcs.rows[y - cv.arcs.first] : nullptr;
         const float dy = y - cy;
         // Intersect this scanline with the annulus. Leave a one-pixel
         // margin and let the squared distance check settle boundary pixels.
@@ -712,21 +770,30 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
             if (end >= 0) {
                 const float off = std::abs(along * ty + normal * tx - radius) - width * .18f;
                 if (off > 0) d = end > taper * off ? std::sqrt(end * end + off * off)
-                    : (off + end * taper) / std::sqrt(1.f + taper * taper);
+                    : (off + end * taper) / tipScale;
             } else {
                 // As in the Direct2D path, width varies as 1 - .82 u^4.
                 // Convert radial displacement to normal distance using its slope.
-                const float ratio = along / normal;
-                const float radialError = std::abs(std::sqrt(d2) - radius);
-                // atan(t) <= t for t >= 0. A lower bound on the width
-                // identifies pixels strictly inside even the widest glow.
-                const float v = ratio / half;
-                const float v2 = v * v;
-                if (end < -reach && radialError + maxReach + .001f < width * (1.f - .82f * v2 * v2)) {
-                    cv.span(cv.pixels + y * cv.w + x, 1, fill);
-                    continue;
+                auto* sample = row ? row->at(samples, x) : nullptr;
+                float theta, radialError;
+                if (sample && sample->axis == angle) {
+                    theta = sample->theta;
+                    radialError = sample->error;
+                } else {
+                    const float ratio = along / normal;
+                    radialError = std::abs(std::sqrt(d2) - radius);
+                    // atan(t) <= t for t >= 0. A lower bound on the width
+                    // identifies pixels strictly inside even the widest glow.
+                    const float v = ratio / half;
+                    const float v2 = v * v;
+                    if (end < -reach && radialError + maxReach + .001f < width * (1.f - .82f * v2 * v2)) {
+                        cv.span(cv.pixels + y * cv.w + x, 1, fill);
+                        continue;
+                    }
+                    theta = std::atan(ratio);
+                    if (sample) *sample = {angle, theta, radialError};
                 }
-                const float u = std::atan(ratio) / half;
+                const float u = theta / half;
                 const float slope = taper * u * u * u;
                 const float delta = width * (1.f - .82f * u * u * u * u);
                 const float side = radialError - delta;
@@ -756,8 +823,10 @@ struct Layer {
     HGDIOBJ previous{};
     SIZE size{};
     bool lit{};
+    ArcMap arcs;
 
     void release() {
+        arcs = {};
         if (previous) SelectObject(dc, previous);
         if (bitmap) DeleteObject(bitmap);
         if (dc) DeleteDC(dc);
@@ -801,7 +870,7 @@ struct Layer {
         if (!resize({region.right - region.left, region.bottom - region.top})) return false;
         std::fill_n(bits, static_cast<size_t>(size.cx) * size.cy, 0u);
         OverlayCanvas cv{bits, static_cast<int>(size.cx), static_cast<int>(size.cy),
-                         {static_cast<float>(region.left), static_cast<float>(region.top)}};
+                         {static_cast<float>(region.left), static_cast<float>(region.top)}, arcs};
         paintCues(cv, box, frame, o, sectors);
         return submit({screen.left + region.left, screen.top + region.top});
     }
@@ -1115,7 +1184,7 @@ struct Visual::Impl {
                 std::copy_n(guides.bits+offset,cueBounds.right-cueBounds.left,panel.bits+offset);
             }
         }
-        OverlayCanvas cv{panel.bits,static_cast<int>(size.cx),static_cast<int>(size.cy),{}};
+        OverlayCanvas cv{panel.bits,static_cast<int>(size.cx),static_cast<int>(size.cy),{},panel.arcs};
         paintCues(cv,box,frame,opts);
         // Only composite glyphs at pixels restored above, otherwise the
         // antialiased edges of a static caption would darken or brighten.

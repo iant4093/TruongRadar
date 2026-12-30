@@ -498,6 +498,29 @@ void overlayPixelTests(HWND owner, LONG left, bool large) {
         check(blank(), "zero opacity clears live overlay");
         f.events = false;
         opts.opacity = 90;
+        if (style != 1) {
+            // Wide stereo arcs visit some pixels that a different axis uses
+            // in surround. Compare the warmed surface to a fresh rasterization.
+            f.channels = 2;
+            f.mask = 3;
+            f.level = {};
+            f.level[3] = f.level[7] = 1.f;
+            draw();
+            f.channels = 8;
+            f.mask = 0x63f;
+            f.level = {.95f,.36f,.81f,.56f,.84f,.25f,.96f,.48f,0.f};
+            for (bool events : {false, true}) {
+                f.events = events;
+                draw();
+                const std::vector<DWORD> warm(image.data, image.data + width * height);
+                overlay.hide();
+                overlay.show(owner, area, false, opts);
+                draw();
+                check(std::equal(warm.begin(), warm.end(), image.data),
+                      "cached arc geometry matches a fresh draw at every pixel");
+            }
+            f.events = false;
+        }
     }
     f.level.fill(.7f);
     opts.emphasis = 1;

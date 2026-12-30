@@ -142,6 +142,81 @@ void afterSilence() {
     }
 }
 
+// A loud one-sided sound stops, but neither channel actually falls silent.
+// The quieter second hit can repeat the first direction, switch or be centered.
+// Use tones rather than the noise bursts in backgroundSweep so repeated energy
+// falls in the same frequency bands as the loud first event.
+void repeatedHits() {
+    unsigned correct=0, directed=0, centered=0, falseSide=0;
+    for (unsigned prior : {0u,1u})
+    for (unsigned gap : {5u,9u})
+    for (unsigned offset : {0u,41u,192u,344u})
+    for (unsigned frequency : {500u,1000u,2000u,4000u})
+    for (float amplitude : {.04f,.07f})
+    for (unsigned next : {0u,1u,2u}) {
+        Scene scene;
+        const unsigned start=(25+gap)*hop+offset;
+        const auto input=[=](unsigned t,float* pair) {
+            const double seconds=double(t)/rate;
+            const float bed=static_cast<float>(.012*(1.+.3*std::sin(12.*seconds)));
+            pair[0]=bed*static_cast<float>(std::sin(2.*std::numbers::pi*223*seconds));
+            pair[1]=.6f*bed*static_cast<float>(std::sin(2.*std::numbers::pi*331*seconds));
+            if (t<25*hop) pair[prior]+=.4f*tone(t,frequency);
+            if (t>=start && t<start+6*hop) {
+                const float hit=amplitude*tone(t,frequency);
+                pair[0]+=next==1 ? .3f*hit : hit;
+                pair[1]+=next==0 ? .3f*hit : hit;
+            }
+        };
+        unsigned seen=0;
+        while (scene.elapsed<start+9*hop) {
+            const auto out=scene.draw(hop,input);
+            if (scene.elapsed>start) seen|=directions(out);
+        }
+        if (next==2) {
+            ++centered;
+            if (seen) ++falseSide;
+        } else {
+            ++directed;
+            if (seen==(next==0?left:right)) ++correct;
+        }
+    }
+    std::printf("Repeated synthetic hits over continuous ambience: %u/%u correct, "
+                "%u/%u centered false sides.\n",correct,directed,falseSide,centered);
+    check(correct==directed && !falseSide,"a louder previous event cannot bias a quiet repeat");
+}
+
+void briefDipAndPacketGap() {
+    // A 24 ms dip produces just two complete low-power windows. It must
+    // not re-arm detection when the previous tone returns.
+    Scene scene;
+    scene.profile.trail = 0;
+    auto input = [](unsigned t, float* pair) {
+        pair[0] = (t >= 25 * hop && t < 28 * hop ? .012f : .4f) * tone(t, 2000);
+    };
+    for (unsigned i = 0; i < 35; ++i) {
+        const auto out = scene.draw(hop, input);
+        if (i >= 25) check(!directions(out), "brief dip cannot retrigger a steady tone");
+    }
+
+    // A timestamp gap of a whole analysis window is different from
+    // continuous, quieter samples. Only the gap clears the old reference.
+    for (bool gap : {false, true}) {
+        Scene source;
+        source.profile.trail = 0;
+        audio::Cues tail;
+        constexpr uint64_t stamp = 10000000, hopTicks = 80000;
+        source.analyzer.beginPacket(stamp, 25 * hop, 4, tail);
+        source.draw(25 * hop, input);
+        const auto next = stamp + (gap ? 27 : 25) * hopTicks;
+        check(!source.analyzer.beginPacket(next, hop, 4, tail), "aligned packet has no tail");
+        const auto out = source.draw(hop, [](unsigned t, float* pair) {
+            pair[0] = .06f * tone(t, 2000);
+        });
+        check(directions(out) == (gap ? left : 0u), "event history respects the sample clock gap");
+    }
+}
+
 void detectionBeforeAggregation() {
     for (int detection : {0, 1, 2}) {
         for (float peak : {.003f, .009f}) {
@@ -203,6 +278,15 @@ void transitions() {
     scene.worker.discontinuity();
     check(!directions(scene.draw(hop, hit(0, 0))), "a discontinuity clears every previous marker");
     check(!directions(scene.draw(2 * hop, hit(.2f, .18f))), "near-equal stereo cannot choose a side");
+
+    // A replacement stream can share the exact format and discontinuity
+    // counter. No cue from the old stream may outlive that change.
+    Scene replaced;
+    replaced.profile.trail = 700;
+    check(directions(replaced.draw(hop, hit(.4f, 0))) == left, "marker before stream replacement");
+    ++replaced.source.streamId;
+    replaced.analyzer.reset();
+    check(!directions(replaced.draw(hop, hit(0, 0))), "a new stream clears an older marker immediately");
 }
 
 void routing() {
@@ -315,6 +399,8 @@ void backgroundSweep(unsigned hz) {
 int wmain() {
     mixedAudio();
     afterSilence();
+    repeatedHits();
+    briefDipAndPacketGap();
     detectionBeforeAggregation();
     oneShot();
     transitions();

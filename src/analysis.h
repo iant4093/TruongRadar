@@ -180,8 +180,34 @@ class Analyzer {
         std::array<float, 4> sums{}, previous{}, reported{};
         std::array<float, 3> background{};
     };
+    struct BandReference {
+        float power{}, quietPeak{};
+        unsigned quietHops{};
+
+        void follow(float measured) noexcept {
+            // A loud event can end while quieter ambience continues. After
+            // three successive windows at least 12 dB below the reference,
+            // use the loudest of those readings as the new background. A
+            // single dip must not turn an ordinary rebound into a new hit.
+            if (measured*16.f < power) {
+                quietPeak=std::max(quietPeak,measured);
+                if (++quietHops==3) {
+                    power=quietPeak;
+                    quietHops=0;
+                    quietPeak=0;
+                    return;
+                }
+            } else {
+                quietHops=0;
+                quietPeak=0;
+            }
+            const float difference=measured-power;
+            power+=difference*(difference>0 ? .18f : .10f);
+            if (power<1.e-14f) power=0;
+        }
+    };
     std::array<Channel, 32> history{};
-    std::array<std::array<float,4>,32> backgroundPower{};
+    std::array<std::array<BandReference,4>,32> backgroundPower{};
     std::array<int, 32> positions{};
     unsigned channels, hop, sampleRate, count = 0;
     uint64_t expectedStart = 0;
@@ -326,14 +352,13 @@ class Analyzer {
             // prevents a filter's residual ringing becoming a new sound.
             for (size_t b=0; b<base.size(); ++b) {
                 const float power=(c.sums[b]+c.previous[b])*scale;
-                const float difference=power-base[b];
+                const float difference=power-base[b].power;
                 increase=std::max(increase,difference);
-                if (power >= 4.f*base[b]) {
+                if (power >= 4.f*base[b].power) {
                     onset=std::max(onset,difference);
                     if (channels==2 && b<3) stereoBands[i][b]=std::min(total,difference);
                 }
-                base[b]+=difference*(difference>0 ? .18f : .10f);
-                if (base[b]<1.e-14f) base[b]=0;
+                base[b].follow(power);
             }
             c.previous=c.sums;
             c.sums={};
