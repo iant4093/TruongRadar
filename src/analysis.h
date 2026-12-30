@@ -411,12 +411,17 @@ class Analyzer {
             // pairs across the room, even when their spectra are similar.
             const bool neighbors=(active&((active<<1)|(active>>7))) ||
                 (active==0x50 && std::find(positions.begin(),positions.begin()+channels,5)==positions.begin()+channels);
-            if (neighbors || std::popcount(active)>=3) for (size_t i=0;i<8;++i) {
-                if (!result.level[i] || result.level[i]>=highest-6.f/72.f) continue;
+            // For wider spreads, keep the half-power region of the attack.
+            // Let a distinct band qualify a quieter simultaneous source.
+            const bool spread=std::popcount(active)>=3;
+            const float margin=spread ? 3.f/72.f : 6.f/72.f;
+            const float ratio=spread ? 2.f : 4.f;
+            if (neighbors || spread) for (size_t i=0;i<8;++i) {
+                if (!result.level[i] || result.level[i]>=highest-margin) continue;
                 bool distinct=false;
                 for (size_t b=0;b<3;++b) {
                     const auto power=bands[i][b];
-                    if (power>=minimum && power*4.f>=strongest[b] &&
+                    if (power>=minimum && power*ratio>=strongest[b] &&
                         level(power)>=result.level[i]-6.f/72.f) distinct=true;
                 }
                 if (!distinct) result.level[i]=result.accent[i]=0;

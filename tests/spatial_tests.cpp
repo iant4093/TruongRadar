@@ -205,9 +205,12 @@ void offAxis(const char* name) {
                         if (std::abs(delta)>(n==6?90:60)) ok=false;
                     }
                 }
-                if (!ok && ++errors<=12)
-                    std::printf("%s off-axis %uch %d deg %u Hz, strongest %u observed %x\n",
+                if (!ok && ++errors<=32) {
+                    std::printf("%s off-axis %uch %d deg %u Hz, strongest %u observed %x (relative dB)",
                                 name,n,degrees,hz,principal,seen);
+                    for (unsigned k=0;k<n;++k) std::printf(" %.1f",10*std::log10(power[k]/ *loud+1.e-9));
+                    std::puts("");
+                }
             }
         }
     }

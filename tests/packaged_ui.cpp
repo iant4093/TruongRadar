@@ -7,6 +7,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace fs = std::filesystem;
 using std::wstring;
@@ -67,7 +68,11 @@ struct App {
             GetClassNameW(h,cls,ARRAYSIZE(cls));
             if (!wcscmp(cls,L"TruongRadar.Main")) list.main=h;
             if (!wcscmp(cls,L"TruongRadar.Display")) {
-                if (GetWindowLongPtrW(h,GWL_STYLE)&WS_POPUP) list.overlay=h;
+                if (GetWindowLongPtrW(h,GWL_STYLE)&WS_POPUP) {
+                    wchar_t title[128]{};
+                    GetWindowTextW(h,title,ARRAYSIZE(title));
+                    if (std::wstring_view(title).ends_with(L"Overlay")) list.overlay=h;
+                }
                 else list.companion=h;
             }
             return TRUE;
@@ -153,7 +158,7 @@ int wmain(int argc, wchar_t** argv) try {
         app.click(L"Freeze");
         app.click(L"Try on display");
         const auto d=app.windows();
-        require(d.overlay && d.companion && IsWindowVisible(d.companion) &&
+        require(d.overlay && IsWindowVisible(d.overlay) && d.companion && IsWindowVisible(d.companion) &&
                 app.text(d.companion).ends_with(L"Companion") &&
                 app.text(app.main).ends_with(L"Demo on display"),"Demo displays missing");
         app.click(L"Stop display demo");

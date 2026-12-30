@@ -113,7 +113,7 @@ public:
     }
     wstring source() const {
         if (p().application) return p().sourceName.empty()?L"Choose a game or app":p().sourceName;
-        return p().device.empty()?L"All audio · Default output":L"All apps · "+p().sourceName;
+        return p().device.empty()?L"All apps · Default output":L"All apps · "+p().sourceName;
     }
     wstring status() const {
         if (previewOut) return L"Demo on display";
@@ -715,7 +715,10 @@ void Controller::paint(HDC dc) {
             row(0,L"Source",source());
             row(1,L"Display",destinations[p().destination]); row(2,L"Appearance",styles[p().view.style]);
             row(3,L"Response",modes[p().mode]); row(4,L"Direction",coverages[p().coverage]);
-            text(dc,L"Start radar waits for one matching app. If several copies are open, choose one under Listen to.",box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
+            const auto hint=!p().application ? L"Every app on this output can trigger cues, including chat and notifications." :
+                p().identity.empty() ? L"Choose a running game under Listen to on Radar to save it in this profile." :
+                L"Start radar waits for one matching app. If several copies are open, choose one under Listen to.";
+            text(dc,hint,box(left,506,content,42),pal.dim,14,400,DT_LEFT,true);
         } else text(dc,L"Use a unique name up to 40 characters long.",box(left,272,content,34),pal.dim);
     } else {
         text(dc,L"TruongRadar  ·  1.0.0",box(left,439,content-205,34),pal.ink,18,600);

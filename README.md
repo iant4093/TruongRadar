@@ -54,7 +54,7 @@ These examples come from the Windows overlay renderer. The top row shows the sam
 - Choose one app and its child processes, or all audio on a playback device.
 - Highlight new sounds, soften steady backgrounds or follow continuous levels.
 - Adjust cue size, color, outline and persistence. Give either side extra emphasis.
-- Save profiles for different games and pause from the system tray or a shortcut. On Start, a saved app reconnects if exactly one running audio session matches its path.
+- Save a profile for each game. Start the radar before launching a saved game and cancel the wait from the app, tray or pause shortcut.
 
 ## Install
 
@@ -69,6 +69,8 @@ On x64, run the installer for your Windows account. On either architecture, extr
 1. On **Radar**, open **Mixed sounds** and select **Overlapping sounds**. In this silent demo, **New sounds** with **Standard** detection picks out the brief left cue, **Clear side** follows the louder right side and **Balanced** shows both. **Strong only** filters out this quiet hit.
 2. Start your game and let it play audio. Under **Listen to**, select the game to exclude other apps such as Discord. Choose **Show on** and a display.
 3. Select **Start radar** and switch back to the game. Press **Ctrl + Alt + R** to pause or resume. By default, closing the controls sends the app to the system tray.
+
+**Next session.** Select your saved profile and press **Start radar** even if the game is closed. While waiting, the app checks for an audio session matching the saved executable path. It captures no audio and keeps both displays hidden. One matching process starts the radar. If several copies are running, select the one you want under **Listen to**. **Cancel wait** and the pause shortcut cancel the search. Closing the game returns the radar to paused.
 
 **Per-app capture is stereo.** A longer arc or bar means stronger audio on that side. Equal sides can mean centered speech or several sounds at once. The radar cannot identify footsteps, distance, elevation or player positions.
 
@@ -90,7 +92,7 @@ On x64, run the installer for your Windows account. On either architecture, extr
 | Keep brief sounds visible longer | Increase **Persistence**. Lower it if cues seem to linger. |
 | Move between pages using the keyboard | Press **Ctrl + 1** through **Ctrl + 5**. Use **Tab** to move between controls and **Enter** to select. |
 
-**New sounds** compares increases across frequency bands with recent background levels. The arrow fades after the change. Adjust **Appearance → Persistence** to change how long brief cues last.
+**New sounds** compares increases across frequency bands with recent background levels. The arrow fades after the change. Adjust **Appearance → Persistence** to change how long brief cues last. In a surround mix, one sound can reach several speakers. The app filters weaker copies of simultaneous changes while allowing distinct frequency bands to stand out. Similar sounds happening together can still merge.
 
 **Clear side** compares left and right before applying cue strength and persistence. A lead of at least 6 dB lights that side immediately. A smaller lead of at least 4 dB needs a second reading 8 ms later to reduce flashes. Once lit, a 3 dB lead keeps the cue visible. Sounds below −54 dBFS are ignored. Switching sides clears the old cue immediately. A brief hit can appear for one refresh and fade for up to 60 ms in silence.
 
@@ -103,6 +105,7 @@ The filter can hide a quieter second sound. Choose **Balanced** to see both. Mon
 | What you see | What to try |
 | --- | --- |
 | Game missing or no signal | Reopen the source list while the game plays audio. If needed, select its output. All apps on that device can trigger cues, including chat. |
+| Waiting for game audio | Launch the saved game and let it play sound. If an update moved the game, or more than one copy is running, select the running game under **Listen to**. |
 | Overlay missing | Focus the selected game. Try borderless or windowed mode, or choose **Separate window**. |
 | Chat or notifications light up the radar | Under **Listen to**, choose the running game instead of an **All apps** output. This excludes separate apps such as Discord. Voice chat mixed into the game itself can still appear. |
 | Choose display | The saved display is unavailable. Reconnect it or select a new destination on **Radar**. |
@@ -138,7 +141,13 @@ pwsh -File ./tests/install.ps1
 
 On an ARM64 PC, add `-Arch arm64` to each command and use the Visual Studio ARM64 tools. Packaging writes the portable ZIP and checksums to `dist/`. The x64 build also verifies a pinned Inno Setup download and builds an installer. The installer test uses an isolated folder to check startup, repair and removal.
 
-On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v0.3.0-rc.3 download and check that user files survive removal.
+On x64, pass `-TestUpgrade` to `tests/install.ps1` to test an in-place upgrade from the verified v0.3.0-rc.4 download and check that user files survive removal.
+
+### What the tests cover
+
+- The spatial tests render isolated sounds at known directions using [Microsoft X3DAudio](https://learn.microsoft.com/en-us/windows/win32/api/x3daudio/nf-x3daudio-x3daudiocalculate). The x64 CI job also uses [OpenAL Soft loopback](https://openal-soft.org/openal-extensions/SOFT_loopback.txt). To include that test locally, run `./build.ps1 -Test -OpenALTest` on x64. The build checks the downloaded SDK against a pinned SHA-256 digest. The app ships without this dependency.
+- Synthetic encounters use independently timed audio packets and redraws, with stereo and surround fixtures. The tests distinguish isolated hits from overlapping sounds and include quiet periods, restarts, stale packets and near-center controls.
+- The hosted Windows tests launch the extracted ZIP, visit all five pages, start and cancel a game wait, exercise both demo displays and check profile persistence after restarting. These checks do not measure live game FPS, physical speaker placement or audio-to-display latency.
 
 ### Measure performance
 
