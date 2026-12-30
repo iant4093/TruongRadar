@@ -634,17 +634,28 @@ struct ArcMap {
         s.blocks.reset(new (std::nothrow) Block[(count+3)/4]);
         if (!s.blocks) {s.caps.reset(); return nullptr;}
         total+=count;
+        // In thick arcs, group the solid interior and outside pixels so
+        // four neighboring samples often need only a fill or no work.
+        constexpr unsigned radialBins=8;
+        const unsigned bins=box.weight>=14 ? radialBins : 1;
+        std::array<unsigned,buckets*radialBins+1> starts{};
+        const auto bucket=[&](float theta,float error) {
+            const auto angular=std::min(buckets-1,unsigned(theta/s.step));
+            if (bins==1) return angular;
+            return angular*bins+std::min(bins-1,unsigned(error*(bins/pad)));
+        };
         unsigned next=0;
         walk([&](float along,float normal,float d2,int offset){
             const float theta=std::atan(along/normal);
-            samples[next++]={along,normal,theta,std::abs(std::sqrt(d2)-radius),d2,offset};
-            ++s.end[std::min(buckets-1,unsigned(theta/s.step))+1];
+            const float error=std::abs(std::sqrt(d2)-radius);
+            samples[next++]={along,normal,theta,error,d2,offset};
+            ++starts[bucket(theta,error)+1];
         });
-        for (unsigned k=1;k<=buckets;++k) s.end[k]+=s.end[k-1];
-        auto cursor=s.end;
+        for (unsigned k=1;k<=buckets*bins;++k) starts[k]+=starts[k-1];
+        for (unsigned k=1;k<=buckets;++k) s.end[k]=starts[k*bins];
         for (unsigned k=0;k<count;++k) {
             const auto& sample=samples[k];
-            const unsigned index=cursor[std::min(buckets-1,unsigned(sample.theta/s.step))]++;
+            const unsigned index=starts[bucket(sample.theta,sample.error)]++;
             auto& block=s.blocks[index/4];
             const unsigned lane=index%4;
             block.theta[lane]=sample.theta;
@@ -1052,6 +1063,14 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
             const auto inside=XMVectorAndInt(XMVectorGreaterOrEqual(square,XMVectorReplicate(lo)),
                                              XMVectorLessOrEqual(square,XMVectorReplicate(hi)));
             const auto d=XMVectorSelect(XMVectorReplicate(reach),distances,inside);
+            if (box.weight>=14) {
+                if (XMVector4GreaterOrEqual(d,XMVectorReplicate(reach))) continue;
+                if (XMVector4LessOrEqual(d,XMVectorReplicate(-reach))) {
+                    for (const auto offset:p.offset)
+                        cv.pixels[offset]=blendPixel(cv.pixels[offset],fill);
+                    continue;
+                }
+            }
             const auto boundary=XMVectorAbs(d);
             DWORD values[4]={cv.pixels[p.offset[0]],cv.pixels[p.offset[1]],
                              cv.pixels[p.offset[2]],cv.pixels[p.offset[3]]};
@@ -1442,7 +1461,7 @@ struct Visual::Impl {
         slowDraws=0;
     }
 
-    bool paintSoftwarePanel(HDC dc, const RECT& r, const Layout& box, View view) {
+    bool paintSoftwarePanel(HDC dc, const RECT& r, const Layout& box, View view) try {
         const SIZE size{r.right, r.bottom};
         const auto count=static_cast<size_t>(size.cx)*size.cy;
         // Two top-down bitmaps, 8 MiB combined at the upper bound.
@@ -1538,6 +1557,10 @@ struct Visual::Impl {
         const bool copied=BitBlt(dc,0,0,size.cx,size.cy,panel.dc,0,0,SRCCOPY)!=FALSE;
         GdiFlush(); // finish queued reads before the next CPU write to this DIB
         return copied;
+    } catch (const std::bad_alloc&) {
+        // A partial glyph or scanline list is unusable. Both callers
+        // discard the cached panel and use the Direct2D fallback.
+        return false;
     }
 
     // Grid, guides and tick marks only depend on layout. Drawing them once
