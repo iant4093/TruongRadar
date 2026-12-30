@@ -180,11 +180,16 @@ public:
     void trayMenu() {
         POINT point{}; GetCursorPos(&point);
         SetForegroundWindow(hwnd);
+        const auto epoch=searchEpoch;
+        const bool wasLive=live, wasWaiting=waiting, wasDemo=previewOut;
         int result=choose(hwnd,{point.x,point.y,point.x,point.y},
             {L"Open TruongRadar",waiting?L"Cancel wait":live?L"Pause radar":previewOut?L"Stop demo":L"Start radar",L"",L"Quit"});
         PostMessageW(hwnd,WM_NULL,0,0);
         if (result==0) showMain();
-        if (result==1) command(Action);
+        // Menus pump hotkeys, suspend and display notifications. Never
+        // interpret an obsolete pause/cancel command as a fresh start.
+        if (result==1 && epoch==searchEpoch && wasLive==live &&
+                wasWaiting==waiting && wasDemo==previewOut) command(Action);
         if (result==3) command(Exit);
     }
     void persist() {
@@ -263,8 +268,13 @@ public:
         }
     }
     void screenChange() {
-        displays=monitors();
-        if (live||previewOut) {
+        auto next=monitors();
+        const bool sameScreens=std::equal(displays.begin(),displays.end(),next.begin(),next.end(),
+            [](const auto& a,const auto& b) {return a.id==b.id && a.primary==b.primary;});
+        displays=std::move(next);
+        // Launching in fullscreen can change only the resolution. While
+        // waiting there are no active windows to displace on these screens.
+        if ((live||previewOut) && !(waiting && sameScreens && !displays.empty())) {
             note=L"Displays changed. Check placement before restarting."; stop();
         }
         layout();
@@ -317,13 +327,17 @@ public:
         return live;
     }
     bool pollGame() {
-        if (popup || modal || sizing || editing) return false;
+        if (popup || modal || sizing) return false;
         try {
             if (gameSearch.valid()) {
                 if (gameSearch.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return false;
-                const auto result=gameSearch.get();
-                if (resolveGame(pendingEpoch,result)) return true;
-                if (!waiting || pendingEpoch==searchEpoch) {timer();return false;}
+                if (pendingEpoch==searchEpoch) {
+                    if (resolveGame(pendingEpoch,gameSearch.get())) return true;
+                    timer();
+                    return false;
+                }
+                // Ignore both results and exceptions from a cancelled scan.
+                gameSearch={};
             }
             pendingEpoch=searchEpoch;
             gameSearch=std::async(std::launch::async,[scan=enumerateSessions]() -> std::vector<App> {
@@ -492,7 +506,7 @@ void Controller::layout() {
         const int w=mid-left-22;
         button(Demo,box(left,btm-91,w-113,39),L"",Role::Value,live?coverage():demos[demo]);
         button(DemoPlay,box(mid-126,btm-91,104,39),
-               live?L"Pause":playing?L"Freeze":L"Play demo",Role::Button);
+               waiting?L"Cancel wait":live?L"Pause":playing?L"Freeze":L"Play demo",Role::Button);
         button(DemoOut,box(left,btm-42,w,42),live?L"Audio source and coverage":previewOut?L"Stop display demo":L"Try on display",Role::Button);
     }
     if (page==0) {

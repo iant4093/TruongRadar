@@ -58,6 +58,18 @@ try {
     $env:TRUONGRADAR_TEST_DIR = (New-Item -ItemType Directory -Path (Join-Path $sandbox 'data')).FullName
     Expand-Archive -LiteralPath $zip -DestinationPath $portable
     Test-Payload $portable
+    if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        $uiData = (New-Item -ItemType Directory -Path (Join-Path $sandbox 'UI fixture')).FullName
+        $program = Join-Path $portable 'TruongRadar.exe'
+        $test = Join-Path $build "$Arch\packaged_ui.exe"
+        $ui = Start-Process -FilePath $test -ArgumentList ('"{0}" "{1}"' -f $program,$uiData) -WindowStyle Hidden -PassThru -RedirectStandardOutput "$sandbox/ui-output.txt" -RedirectStandardError "$sandbox/ui-error.txt"
+        try {
+            if (!$ui.WaitForExit(120000)) { $ui.Kill($true); $ui.WaitForExit(); throw 'Packaged UI timed out' }
+            $ui.WaitForExit()
+            Get-Content -LiteralPath "$sandbox/ui-output.txt","$sandbox/ui-error.txt"
+            if ($ui.ExitCode) { throw 'Packaged UI test failed' }
+        } finally { $ui.Dispose() }
+    }
     if ($Arch -eq 'arm64') {
         Write-Host 'Verified ARM64 checksum, ZIP contents and startup.'
         return

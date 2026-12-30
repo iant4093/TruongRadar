@@ -142,15 +142,23 @@ void exercise(const char* name) {
             for (unsigned phase : {0u,97u,203u,377u}) {
                 const auto pcm=mixer.render(hit(phase),n,std::sin(angle),std::cos(angle));
                 check(std::any_of(pcm.begin(),pcm.end(),[](float x){return std::abs(x)>.01f;}),"audible mix");
+                std::array<double,8> power{};
+                for (size_t k=0;k<pcm.size();++k) power[k%n]+=pcm[k]*pcm[k];
+                if (n==8 && !phase) {
+                    std::printf("%s %d degrees channel rms",name,degrees);
+                    for (double value : power) std::printf(" %.4f",std::sqrt(value/frames));
+                    std::puts("");
+                }
                 for (unsigned hz : {30u,60u}) {
                     const auto seen=read(pcm,n,mask,hz);
                     ++total;
-                    // Adjacent speakers may also receive the same hit. The
-                    // intended sector must appear, with no opposite sector.
-                    const unsigned opposite=((expected<<4)|(expected>>4))&255;
-                    if (n==2 ? seen==expected : (seen&expected)==expected && !(seen&opposite)) ++passed;
+                    // Some mixers leave the center speaker unused. Require
+                    // both front channels for a phantom center in that case.
+                    const unsigned target=n==8 && !degrees && power[2]<1.e-9 ? 5u : expected;
+                    const unsigned neighbors=((target<<1)|(target>>7)|(target>>1)|(target<<7))&255;
+                    if (n==2 ? seen==target : (seen&target)==target && !(seen&~(target|neighbors))) ++passed;
                     else std::printf("%s %uch %d degrees phase %u %uHz expected %x saw %x\n",
-                                     name,n,degrees,phase,hz,expected,seen);
+                                     name,n,degrees,phase,hz,target,seen);
                 }
             }
         }

@@ -98,6 +98,10 @@ try {
         if ($process.ExitCode) { throw "Application smoke test failed ($($process.ExitCode))" }
         Write-Output 'Application smoke test passed.'
     }
+    if ($Test -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        & cl.exe @flags tests\packaged_ui.cpp "/Fe$obj\packaged_ui.exe" /link /MANIFEST:EMBED /MANIFESTINPUT:assets\app.manifest @link
+        if ($LASTEXITCODE) { throw 'Packaged UI test build failed' }
+    }
     if ($Benchmark) {
         & "$perfDir\performance.exe" 30 60 0 1
         if ($LASTEXITCODE) { throw 'Performance test failed' }

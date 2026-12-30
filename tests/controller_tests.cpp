@@ -268,7 +268,7 @@ static void exercise(Controller& c) {
     c.p().monitor.clear();
     c.smoke=true;
     std::puts("Checking one-shot wait for a saved game");
-    c.enumerateSessions=[]() -> std::vector<App> { return {}; };
+    c.enumerateSessions=[]() -> std::vector<App> { throw 1; };
     c.p().identity=L"C:\\Games\\Example.exe";
     c.p().sourceName=L"Example.exe";
     c.p().destination=2;
@@ -281,6 +281,7 @@ static void exercise(Controller& c) {
     c.gameSearch.wait();
     SendMessageW(h,WM_HOTKEY,1,0);
     assert(!c.live && !c.waiting && !c.timerInterval && !c.pid);
+    c.enumerateSessions=[]() -> std::vector<App> { return {}; };
     click(Action);
     assert(c.waiting && c.searchEpoch!=cancelled && c.gameSearch.valid());
     c.gameSearch.wait(); c.tick();
@@ -288,8 +289,15 @@ static void exercise(Controller& c) {
     assert(!c.resolveGame(c.searchEpoch,{{1,L"Example.exe",2,L"C:\\Other\\Example.exe"}}));
     assert(!c.resolveGame(c.searchEpoch,{{1,L"Example.exe",2,c.p().identity},{3,L"Example.exe",4,c.p().identity}}));
     assert(!c.capture.frame().running && !c.companion.handle());
+    c.displays.front().rect.right+=100;
+    SendMessageW(h,WM_DISPLAYCHANGE,32,MAKELPARAM(1280,720));
+    assert(c.waiting && !c.companion.handle());
     SendMessageW(h,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
     assert(!c.waiting && !c.timerInterval && !c.live);
+    click(Action);
+    c.displays.front().id=L"removed";
+    SendMessageW(h,WM_DISPLAYCHANGE,32,0);
+    assert(!c.waiting && !c.live);
     c.p().identity.clear(); c.p().sourceName.clear();
     c.p().destination=0;
     std::puts("Checking display demo and pause");
@@ -339,14 +347,22 @@ static void exercise(Controller& c) {
     const auto childStart=(ULONGLONG(created.dwHighDateTime)<<32)|created.dwLowDateTime;
     assert(!watchApp(child.dwProcessId,childStart+1));
     c.p().identity=path;
-    click(Action);
+    click(Profiles); click(RenameProfile);
+    SetWindowTextW(c.input,L"Unfinished profile");
+    SendMessageW(h,WM_HOTKEY,1,0);
     assert(c.waiting && !c.pid);
+    if (c.pendingEpoch!=c.searchEpoch) {c.gameSearch.wait(); c.tick();}
     c.gameSearch.wait(); c.tick();
+    assert(!c.gameSearch.valid() && c.waiting);
     assert(!c.resolveGame(cancelled,{{child.dwProcessId,L"Example",childStart,path}}));
     assert(!c.resolveGame(c.searchEpoch,{{child.dwProcessId,L"Example",childStart+1,path}}));
     assert(c.resolveGame(c.searchEpoch,{{child.dwProcessId,L"Example",childStart,path}}));
     assert(!c.waiting && c.pid==child.dwProcessId && c.selectedCreation==childStart);
     c.tick();
+    wchar_t pending[64]{};
+    GetWindowTextW(c.input,pending,64);
+    assert(c.editing==RenameProfile && std::wstring(pending)==L"Unfinished profile");
+    click(CancelEdit); click(Radar);
     assert(c.live && c.suspended && c.hiddenApp && !c.capture.frame().running);
     assert(c.timerInterval==180 && !c.cadence.handle());
     // Simulate notification delivery without bringing anything to the

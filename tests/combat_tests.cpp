@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <mutex>
 #include <numbers>
 #include <vector>
@@ -14,13 +15,6 @@
 namespace {
 using namespace radar;
 constexpr double tau = 2 * std::numbers::pi;
-
-void require(bool ok, const char* reason) {
-    if (!ok) {
-        std::fprintf(stderr, "Synthetic encounter failed: %s\n", reason);
-        std::exit(1);
-    }
-}
 
 struct Encounter {
     struct Hit { unsigned start; int side; };
@@ -72,6 +66,13 @@ struct Encounter {
 };
 
 void replay(const Encounter& mix, unsigned hz) {
+    auto require = [&](bool ok, unsigned sample, const char* reason) {
+        if (!ok) {
+            std::fprintf(stderr, "Synthetic encounter at %u Hz audio, %u Hz draw, %.2f ms: %s\n",
+                         mix.rate, hz, 1000.*sample/mix.rate, reason);
+            std::exit(1);
+        }
+    };
     audio::Analyzer analyzer(mix.rate, 2, 3);
     Profile profile;
     profile.mode = 4;
@@ -111,9 +112,9 @@ void replay(const Encounter& mix, unsigned hz) {
         int visible = 0;
         for (unsigned i = 0; i < out.level.size(); ++i) {
             const float v = out.level[i];
-            require(v >= 0 && v <= 1, "invalid strength");
+            require(v >= 0 && v <= 1, sample, "invalid strength");
             if (v <= .004f) continue;
-            require(!visible && (i == 7 || i == 3), "stereo must show at most one lateral marker");
+            require(!visible && (i == 7 || i == 3), sample, "stereo must show at most one lateral marker");
             visible = i == 7 ? -1 : 1;
         }
         if (sample >= mix.at(9500) && sample < mix.at(13800)) {
@@ -128,15 +129,15 @@ void replay(const Encounter& mix, unsigned hz) {
         for (size_t i = 0; i < mix.labels.size(); ++i) {
             const auto& hit = mix.labels[i];
             if (sample < hit.start || sample >= hit.start + mix.at(350)) continue;
-            require(hit.side == visible, "wrong side or directional cue on a centered impact");
+            require(hit.side == visible, sample, "wrong side or directional cue on a centered impact");
             if (!first[i]) first[i] = sample - hit.start;
             assigned = true;
         }
-        require(assigned, "unexplained cue over settled ambience");
+        require(assigned, sample, "unexplained cue over settled ambience");
     }
     for (size_t i = 0; i < first.size(); ++i) {
         if (!mix.labels[i].side) { ++centered; continue; }
-        require(first[i] && first[i] <= mix.at(75), "missed or late isolated attack");
+        require(first[i] && first[i] <= mix.at(75), mix.labels[i].start, "missed or late isolated attack");
         ++hits;
     }
     const auto worst = *std::max_element(first.begin(), first.end());
