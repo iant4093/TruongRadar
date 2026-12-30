@@ -309,6 +309,26 @@ void routing() {
         check(directions(map.draw(2 * hop, pulse(channel))) == (1u << positions[channel]),
               "a discrete onset reaches its actual 7.1 sector");
     }
+    // A low-frequency impact is spread across several speakers. A quieter,
+    // high-frequency hit originates behind the listener at the same time.
+    Scene overlap(8,0x63f,1);
+    const auto changes=overlap.draw(hop,[](unsigned t,float* data) {
+        const float low=.45f*tone(t,125);
+        data[0]=low;
+        data[1]=low*.12f;
+        data[2]=low*.08f;
+        data[3]=low*2;
+        data[5]=.05f*tone(t,8000);
+        data[7]=low*.15f;
+    });
+    check(directions(changes)==((1u<<0)|(1u<<4)), "a distinct quiet hit survives weaker surround copies");
+    check(changes.level[8]>0, "bass activity remains undirected");
+    Scene pair(8,0x63f,1);
+    auto both=pair.draw(hop,[](unsigned t,float* data) {
+        data[0]=.4f*tone(t,1000);
+        data[5]=.04f*tone(t,1000);
+    });
+    check(directions(both)==((1u<<0)|(1u<<4)), "two independent speakers retain their own levels");
 }
 
 void cadence(unsigned hz) {

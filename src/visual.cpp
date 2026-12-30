@@ -1292,7 +1292,11 @@ struct Visual::Impl {
 #endif
                 if (eligible) {
                     const auto duration=std::chrono::steady_clock::now()-start;
-                    if (duration>std::chrono::microseconds(400)) ++slowDraws;
+                    // Two slow panels plus the overlay can exceed the CPU
+                    // budget even when each target takes less than 400 us.
+                    // Straight edge strips are especially cheap in the DIB.
+                    const auto limit=std::chrono::microseconds(opts.style==1 ? 200 : 400);
+                    if (duration>limit) ++slowDraws;
                     else if (slowDraws) --slowDraws;
                 }
                 panelDeferred = false;

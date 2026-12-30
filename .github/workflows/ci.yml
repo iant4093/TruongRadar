@@ -17,13 +17,13 @@ on:
       version:
         description: Release tag matching the Windows app version
         type: string
-        default: v0.3.0-rc.4
+        default: v1.0.0
       prerelease:
         description: Mark as a preview for testing
         type: boolean
         default: true
       test_upgrade:
-        description: Also test an isolated x64 upgrade from the published v0.3.0-rc.3 installer
+        description: Also test an isolated x64 upgrade from the published v0.3.0-rc.4 installer
         type: boolean
         default: false
       benchmark:
@@ -151,7 +151,7 @@ jobs:
         run: ./installer/package.ps1 -Arch $env:TARGET_ARCH
       - name: Verify packages and launch native app
         env:
-          TEST_UPGRADE: ${{ matrix.arch == 'x64' && inputs.test_upgrade }}
+          TEST_UPGRADE: ${{ matrix.arch == 'x64' && (inputs.test_upgrade || inputs.publish) }}
         run: ./tests/install.ps1 -Arch $env:TARGET_ARCH -TestUpgrade:($env:TEST_UPGRADE -eq 'true')
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
