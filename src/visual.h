@@ -19,7 +19,9 @@ public:
     // companion. Child coordinates are relative to the parent client area.
     void showPreview(HWND owner, RECT bounds, const Options& opts);
     // coverage follows the active profile: left/right, speaker map, activity only.
-    void update(const Frame&, const Options&, int coverage = 0);
+    // Pass the overlay only after submitting the same frame to it. A panel
+    // can then display the very same layered surface through Windows.
+    void update(const Frame&, const Options&, int coverage = 0, const Visual* overlay = nullptr);
     // End capture and show a brief loss message only on an existing overlay.
     // hide() cancels that message too, including during app shutdown.
     void captureLost();
@@ -27,6 +29,7 @@ public:
     bool visible() const;
 #ifdef TRUONGRADAR_BENCHMARK
     bool usesBitmapPanel() const;
+    bool composed() const;
 #endif
     HWND handle() const;
 

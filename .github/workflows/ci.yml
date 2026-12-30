@@ -17,13 +17,13 @@ on:
       version:
         description: Release tag matching the Windows app version
         type: string
-        default: v1.0.2
+        default: v1.0.3
       prerelease:
         description: Mark as a preview for testing
         type: boolean
         default: true
       test_upgrade:
-        description: Also test an isolated x64 upgrade from the published v1.0.1 installer
+        description: Also test an isolated x64 upgrade from the published v1.0.2 installer
         type: boolean
         default: false
       benchmark:
@@ -44,14 +44,16 @@ concurrency:
 
 jobs:
   scheduler:
-    name: Visible 7.1 on ${{ matrix.arch }}
+    name: Visible 7.1 on ${{ matrix.arch }} at ${{ matrix.size }} size
     if: github.event_name == 'workflow_dispatch' && inputs.scheduled_cpu
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {arch: x64, runner: windows-2025}
-          - {arch: arm64, runner: windows-11-vs2026-arm}
+          - {arch: x64, runner: windows-2025, size: default, large: 0}
+          - {arch: arm64, runner: windows-11-vs2026-arm, size: default, large: 0}
+          - {arch: x64, runner: windows-2025, size: maximum, large: 1}
+          - {arch: arm64, runner: windows-11-vs2026-arm, size: maximum, large: 1}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     steps:
@@ -61,6 +63,7 @@ jobs:
       - name: Check scheduled time for the isolated benchmark process
         env:
           TARGET_ARCH: ${{ matrix.arch }}
+          LARGE: ${{ matrix.large }}
           TRUONGRADAR_SCHEDULER: '1'
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
@@ -69,15 +72,50 @@ jobs:
           }
           ./build.ps1 -Arch $env:TARGET_ARCH -HostedScheduler
           $exe = "./build/$env:TARGET_ARCH/scheduler/scheduler.exe"
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public class HostedMonitor {
+             [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+             static extern bool EnumDisplaySettings(string name,int index,IntPtr mode);
+             [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+             static extern int ChangeDisplaySettings(IntPtr mode, int flags);
+             public static void Choose(int desired) {
+                // DEVMODEW is 220 bytes, with dmSize at 68 and dmFields at 72.
+                var p = Marshal.AllocHGlobal(220);
+                try{
+                  for (int i=0;;++i) {
+                    Marshal.WriteInt16(p,68,220);
+                    Marshal.WriteInt16(p,70,0);
+                    if(!EnumDisplaySettings(null,i,p)) break;
+                    // dmBitsPerPel, dmPelsWidth and dmPelsHeight start at byte 168.
+                    int w=Marshal.ReadInt32(p,172), h=Marshal.ReadInt32(p,176);
+                    if(Marshal.ReadInt32(p,168)!=32) continue;
+                    if(w==desired&&h==desired*9/16) {
+                       Marshal.WriteInt32(p,72,0x180000);
+                       if(ChangeDisplaySettings(p,2)==0 && ChangeDisplaySettings(p,0)==0) break;
+                    }
+                  }
+                } finally { Marshal.FreeHGlobal(p); }
+             }
+          }
+          '@
+          # A temporary session change on disposable VMs only. Keep the
+          # existing desktop if the virtual adapter lacks this mode.
+          [HostedMonitor]::Choose(1920)
+          Start-Sleep -Milliseconds 500
           Add-Type -AssemblyName System.Windows.Forms
           $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
           $cases = foreach ($style in 0,1,2) {
             foreach ($response in 0,1,2,3,4) {
-              $csv = & $exe 15 60 1 1 2 $style $response 8 $bounds.Height 0 --scheduler
+              $csv = & $exe 15 60 1 1 2 $style $response 8 $bounds.Height $env:LARGE --scheduler
               if ($LASTEXITCODE) { throw 'Visible benchmark failed' }
               $row = $csv | ConvertFrom-Csv
               if (@($row).Count -ne 1 -or $row.status -ne 'ok' -or $row.style -ne $style -or
                   $row.response -ne $response -or $row.frames -ne 900 -or [int]$row.threads -lt 1 -or
+                  $row.large -ne $env:LARGE -or $row.preview -ne '1' -or $row.destination -ne '2' -or
+                  $row.channels -ne '8' -or $row.hz -ne '60' -or
+                  ($env:LARGE -eq '1' -and ($row.composed -ne '2' -or [int]$row.verification -lt 1)) -or
                   [double]$row.scheduled_pct -le 0 -or [double]$row.elapsed_ms -le 0) {
                 throw "Incomplete scheduling data for style $style, response $response (error $($row.error))"
               }
@@ -89,7 +127,7 @@ jobs:
           "The three visible views ran on a $($bounds.Width) × $($bounds.Height) virtual desktop. Highest mean scheduled CPU across 15 cases was $peak%." >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: scheduler-${{ matrix.arch }}
+          name: scheduler-${{ matrix.size }}-${{ matrix.arch }}
           path: scheduler.csv
           if-no-files-found: error
           retention-days: 14

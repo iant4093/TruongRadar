@@ -1,6 +1,7 @@
 #pragma once
 
 #include "blend.h"
+#include "flatspan.h"
 #include <algorithm>
 #include <cmath>
 
@@ -36,10 +37,18 @@ void draw(const Surface& cv, Point c, float radius, const Cue& q) noexcept {
 
     const Layers solid{glow > 0 ? cv.pack(q.glow) : 0, key > 0 ? cv.pack(q.keyline) : 0,
                        cv.pack(q.fill)};
-    // Most of an overlay is transparent and most of a panel is one color.
-    // The sample is only a hint. Check every destination before reusing it.
-    const DWORD background = cv.pixels[0];
-    const DWORD tinted = solid.over(background);
+    // Edge overlays have a separate halo layer. In arc overlays the halo
+    // radius is at most .60 R. Every arc has weight <= .25 R and its ink
+    // reaches at most .58 weight + 7 outlines + 1 inward, including the
+    // high-contrast minimum. Thus the nearest arc starts beyond 1.42 times
+    // this radius minus the outline allowance. Arrows are painted later.
+    const bool isolated = cv.transparent && outer + 7.f * q.outline + 2.f < .42f * radius;
+    // For a panel or a tight overlay the sample is only a hint. Check
+    // every destination before reusing a precomposited color.
+    const DWORD background = isolated ? 0 : cv.pixels[0];
+    const DWORD lit = blendPixel(background, solid.glow);
+    const DWORD lined = blendPixel(lit, solid.keyline);
+    const DWORD tinted = blendPixel(lined, solid.fill);
     const bool reflectY = first + last == 2.f * cy;
     const int stop = reflectY ? (first + last) / 2 : last;
     const int mid = int(std::ceil(cx));
@@ -64,9 +73,14 @@ void draw(const Surface& cv, Point c, float radius, const Cue& q) noexcept {
                 };
                 const Layers src{ink(glow, q.glow, solid.glow), ink(key, q.keyline, solid.keyline),
                                  ink(fill, q.fill, solid.fill)};
-                const DWORD value = src.over(background);
+                // The radii differ by at least one pixel. When the fill
+                // ramp begins, any enabled outlines already have full
+                // coverage. Reuse their rounded intermediate colors.
+                const DWORD value = src.fill ? blendPixel(lined, src.fill) :
+                                    src.keyline ? blendPixel(lit, src.keyline) :
+                                    src.glow == solid.glow ? lit : blendPixel(background, src.glow);
                 const auto apply = [&](DWORD& pixel) {
-                    pixel = pixel == background ? value : src.over(pixel);
+                    pixel = isolated || pixel == background ? value : src.over(pixel);
                 };
                 apply(row[x]);
                 if (other) apply(other[x]);
@@ -80,8 +94,12 @@ void draw(const Surface& cv, Point c, float radius, const Cue& q) noexcept {
             while (l < r && fringe(r - 1)) --r;
             if (l == r) return;
             const auto span = [&](DWORD* p) {
-                for (int i = 0; i < r - l; ++i)
-                    p[i] = p[i] == background ? tinted : solid.over(p[i]);
+                if (isolated) {
+                    std::fill_n(p, r - l, tinted);
+                    return;
+                }
+                paintFlatSpan(p, r - l, background, tinted,
+                              [&](DWORD pixel) { return solid.over(pixel); });
             };
             span(row + l);
             if (other) span(other + l);

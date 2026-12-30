@@ -1,6 +1,7 @@
 #pragma once
 
 #include "blend.h"
+#include "flatspan.h"
 #include <cmath>
 #include <cstring>
 
@@ -9,7 +10,7 @@ namespace radar {
 // original scan converter for both caps, including caps clipped by an adjacent
 // edge window. Only the pixels between the two endpoint centers belong here.
 template<class Canvas, class Point, class Cue>
-bool paintStripBody(Canvas& cv, Point a, Point b, const Cue& q) {
+bool paintStripBody(Canvas& cv, Point a, Point b, const Cue& q, bool clear = false) {
     const bool horizontal = a.y == b.y;
     if (!horizontal && a.x != b.x) return false;
     const float from = horizontal ? std::min(a.x,b.x) - cv.origin.x : std::min(a.y,b.y) - cv.origin.y;
@@ -66,22 +67,25 @@ bool paintStripBody(Canvas& cv, Point a, Point b, const Cue& q) {
     if (horizontal) {
         for (int pos = 0; pos < width; ++pos) {
             DWORD* row = cv.pixels + (first + pos) * cv.w + begin;
-            const DWORD base = row[length / 3];
-            const DWORD value = composite(base, pos);
-            const DWORD before[4]{base,base,base,base}, after[4]{value,value,value,value};
-            int x = 0;
-            for (; x <= length - 4; x += 4) {
-                if (!std::memcmp(row + x, before, sizeof before))
-                    std::memcpy(row + x, after, sizeof after);
-                else
-                    for (int i = x; i < x + 4; ++i)
-                        row[i] = row[i] == base ? value : composite(row[i], pos);
+            if (clear) {
+                std::fill_n(row, length, composite(0,pos));
+                continue;
             }
-            for (; x < length; ++x) row[x] = row[x] == base ? value : composite(row[x], pos);
+            // Avoid choosing a one-pixel vertical grid line as the hint.
+            const auto* sample = row + length / 3;
+            const DWORD base = sample[0] == sample[1] ? sample[0] : sample[2];
+            paintFlatSpan(row, length, base, composite(base, pos),
+                          [&](DWORD pixel) { return composite(pixel, pos); });
         }
     } else {
         DWORD before[limit], after[limit];
         const auto bytes = sizeof(DWORD) * width;
+        if (clear) {
+            for (int x=0;x<width;++x) after[x]=composite(0,x);
+            for (int y=begin;y<end;++y)
+                std::memcpy(cv.pixels+y*cv.w+first,after,bytes);
+            return true;
+        }
         std::memcpy(before, cv.pixels + (begin + length / 3) * cv.w + first, bytes);
         for (int x = 0; x < width; ++x) after[x] = composite(before[x], x);
         for (int y = begin; y < end; ++y) {

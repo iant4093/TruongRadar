@@ -323,6 +323,125 @@ void distinctAttackDuringFade() {
     }
 }
 
+// Adjacent attacks share one 16 ms analysis window but have opposite
+// beginnings and ends. A much louder first hit must not win a second time.
+void consecutiveAttacks() {
+    unsigned reversed=0, centered=0, surround=0;
+    for (unsigned first : {0u,1u})
+    for (unsigned frequency : {500u,2000u,8000u})
+    for (float ambience : {0.f,.0035f})
+    for (float gain : {.025f,.05f,.07f})
+    for (float remaining : {0.f,.3f,.8f,1.f,1.25f}) {
+        Scene scene;
+        scene.profile.trail=0;
+        const auto input=[=](unsigned t,float* data) {
+            data[0]=data[1]=ambience*tone(t,1000);
+            if (t<hop) data[first]+=.4f*tone(t,frequency);
+            else if (t<2*hop) {
+                const float hit=gain*tone(t,frequency);
+                data[1-first]+=hit;
+                data[first]+=remaining*hit;
+            }
+        };
+        const unsigned previous=first?right:left;
+        const unsigned next=remaining<.5f ? (first?left:right) : 0u;
+        check(directions(scene.draw(hop,input))==previous,"first short attack is immediate");
+        check(directions(scene.draw(hop,input))==next,"a second attack owns the next hop");
+        check(!(directions(scene.draw(hop,input))&~next),"no false direction after the second hit stops");
+        if (next) {
+            Scene batch;
+            check(directions(batch.draw(2*hop,input))==next,"latest clear direction wins a batched pair");
+            ++reversed;
+        } else ++centered;
+    }
+    for (unsigned count : {6u,8u})
+    for (unsigned first : {0u,1u,4u,5u})
+    for (float gain : {.025f,.05f,.07f}) {
+        // Front and rear pairs can each form a phantom center. A single
+        // panned hit and two successive hits must be distinguished.
+        const unsigned second=first^1u;
+        constexpr unsigned sector[]{0,2,1,8,6,4};
+        const unsigned a=1u<<sector[first], b=1u<<sector[second];
+        for (bool together : {true,false}) {
+            Scene scene(count,count==6?0x3f:0x63f,1);
+            scene.profile.trail=0;
+            const auto input=[=](unsigned t,float* data) {
+                if (t<hop) data[first]=.4f*tone(t,2000);
+                if ((t<hop)==together) data[second]=gain*tone(t,2000);
+            };
+            check(directions(scene.draw(hop,input))==a,"first speaker suppresses only simultaneous spill");
+            const unsigned seen=directions(scene.draw(hop,input));
+            check(together ? !(seen&b) : seen==b,"a quieter second speaker appears without waiting");
+            ++surround;
+        }
+    }
+    std::printf("Consecutive attacks: %u immediate reversals, %u centered controls, %u surround checks.\n",
+                reversed,centered,surround);
+}
+
+void staggeredAttacks() {
+    unsigned checked=0;
+    for (unsigned first : {0u,1u})
+    for (unsigned frequency : {500u,2000u,8000u})
+    for (unsigned delay : {1u,41u,128u,192u,280u,320u})
+    for (bool center : {false,true})
+    for (float gain : {.025f,.07f}) {
+        Scene scene;
+        scene.profile.trail=0;
+        const auto input=[=](unsigned t,float* data) {
+            if (t<hop) data[first]=.4f*tone(t,frequency);
+            if (t>=hop+delay && t<2*hop+delay) {
+                data[1-first]=gain*tone(t,frequency);
+                if (center) data[first]=data[1-first];
+            }
+        };
+        const unsigned next=center?0u:(first?left:right);
+        // Split the second hop at a packet boundary unrelated to either
+        // sound. The analyzer may need the next hop for a late onset.
+        check(directions(scene.draw(hop,input))==(first?right:left),"first staggered hit");
+        scene.packet(77,input);
+        const unsigned a=directions(scene.draw(hop-77,input));
+        const unsigned b=directions(scene.draw(hop,input));
+        const unsigned c=directions(scene.draw(hop,input));
+        if ((a|b)!=next || (c&~next))
+            std::fprintf(stderr,"Staggered first %u Hz %u delay %u center %d gain %g saw %u %u %u\n",
+                         first,frequency,delay,int(center),gain,a,b,c);
+        check((a|b)==next && !(c&~next),"delayed onset and release respect direction");
+        ++checked;
+    }
+    std::printf("Staggered stereo attacks: %u center and reversal checks.\n",checked);
+}
+
+void overlappingSurroundBands() {
+    unsigned checked=0;
+    // Each pair includes a 7.1 side speaker or a front/rear diagonal.
+    // Test both neighboring and opposed speakers in both directions.
+    constexpr unsigned sector[]{0,2,1,8,6,4,7,3};
+    constexpr unsigned pairs[][2]{{0,5},{1,4},{6,7},{7,6},{6,0},{7,1}};
+    for (const auto& pair : pairs)
+    for (unsigned offset : {0u,41u,192u})
+    for (bool fresh : {false,true}) {
+        Scene scene(8,0x63f,1);
+        scene.profile.trail=0;
+        const unsigned first=pair[0],second=pair[1];
+        const auto input=[=](unsigned t,float* data) {
+            if (t<hop) data[first]=.4f*tone(t,8000);
+            if (t>=hop+offset) {
+                // Same-band residue must yield to the next speaker. A
+                // separate bass attack at the same level must survive.
+                data[first]=.08f*tone(t, fresh?125:8000);
+                data[second]=.20f*tone(t,8000);
+            }
+        };
+        const unsigned a=1u<<sector[first], b=1u<<sector[second];
+        check(directions(scene.draw(hop,input))==a,"surround lead before a spectral change");
+        check(directions(scene.draw(hop,input))==(fresh?(a|b):b),
+              "preserve a simultaneous new band without replaying a fading speaker");
+        ++checked;
+    }
+    std::printf("Overlapping 7.1 attacks: %u adjacent, diagonal and side checks.\n",checked);
+}
+
 void briefDipAndPacketGap() {
     // A 24 ms dip produces just two complete low-power windows. It must
     // not re-arm detection when the previous tone returns.
@@ -592,6 +711,9 @@ int wmain() {
     partialTransitions();
     repeatedIdleProbes();
     distinctAttackDuringFade();
+    consecutiveAttacks();
+    staggeredAttacks();
+    overlappingSurroundBands();
     briefDipAndPacketGap();
     detectionBeforeAggregation();
     oneShot();

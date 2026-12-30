@@ -23,6 +23,8 @@ struct Window {
     LARGE_INTEGER first, last;
     double cpu;
     int late;
+    unsigned composed, verification;
+    char failure[128];
 };
 
 // Only the two processes for this case know the random mapping name.
@@ -214,11 +216,12 @@ inline int entry(int argc, wchar_t** argv) {
     if (_wtoi(argv[3]) != 1 || seconds < 1 || seconds > 300 || (hz != 30 && hz != 60) ||
         !channels || dest < 0 || style < 0 || response < 0) return 2;
     std::puts("status,error,logical_processors,seconds,hz,channels,destination,style,response,preview,"
-              "frames,elapsed_ms,hz_observed,submit_over_budget,cpu_ms,cpu_pct,scheduled_ms,scheduled_pct,threads,slices");
+              "frames,elapsed_ms,hz_observed,submit_over_budget,cpu_ms,cpu_pct,scheduled_ms,scheduled_pct,threads,slices,"
+              "large,composed,verification");
     const auto row = [&](ULONG error) {
         std::printf("%s,%lu,%lu,%d,%d,%d,%d,%d,%d,%d,%d,", error ? "skipped" : "ok", error,
                     processors, seconds, hz, channels, dest, style, response, preview, seconds * hz);
-        if (error) std::puts(",,,,,,,,");
+        if (error) std::puts(",,,,,,,,,,,");
         return 0;
     };
     if (!hosted()) return row(ERROR_ACCESS_DENIED);
@@ -265,7 +268,11 @@ inline int entry(int argc, wchar_t** argv) {
         } else if (!GetExitCodeThread(pump, &consumed)) consumed = GetLastError();
         CloseHandle(pump);
     }
-    if (!passed) return 2;
+    if (!passed) {
+        std::fprintf(stderr,"Benchmark process %lu, style %d mode %d, exit %lu (%s)\n",
+                     pi.dwProcessId,style,response,code,timing.window->failure);
+        return 2;
+    }
     if (stopped || consumed || ledger.error) return row(stopped ? stopped : consumed ? consumed : ledger.error);
     if (session.props.trace.EventsLost || session.props.trace.RealTimeBuffersLost || session.source.EventsLost)
         return row(ERROR_LOG_FULL);
@@ -279,9 +286,9 @@ inline int entry(int argc, wchar_t** argv) {
     const double ms = 1000. * (last - first) / frequency.QuadPart;
     const double scheduled = 1000. * ticks / frequency.QuadPart;
     row(ERROR_SUCCESS);
-    std::printf("%.4f,%.2f,%d,%.4f,%.4f,%.4f,%.4f,%u,%u\n", ms, seconds * hz * 1000. / ms, window.late,
+    std::printf("%.4f,%.2f,%d,%.4f,%.4f,%.4f,%.4f,%u,%u,%d,%u,%u\n", ms, seconds * hz * 1000. / ms, window.late,
                 window.cpu, window.cpu * 100. / (ms * processors), scheduled, scheduled * 100. / (ms * processors),
-                workers, slices);
+                workers, slices, _wtoi(argv[10]), window.composed, window.verification);
     return 0;
 }
 } // namespace scheduler

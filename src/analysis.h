@@ -366,6 +366,9 @@ class Analyzer {
         std::array<std::array<float,3>,9> bands{};
         const bool stereo=channels==2 && positions[0]==7 && positions[1]==3;
         std::array<float,2> powerLR{}, residualLR{};
+        unsigned fading=0;
+        std::array<unsigned,8> freshBands{};
+        float incoming=0;
         constexpr float minimum = 1.e-6f; // -60 dBFS, before the profile's floor
         const auto level = [](float power) {
             return power > 6.31e-8f ? std::clamp(1.f + std::log10(power)*(10.f/72.f),0.f,1.f) : 0.f;
@@ -408,9 +411,6 @@ class Analyzer {
                 }
                 base[b].follow(power);
             }
-            c.previous=c.sums;
-            c.sums={};
-            c.reported={};
             // Keep the other side's increase in the comparison even when it
             // falls below the relative gate on a loud bed of background sound.
             const float rise=std::min(total,increase);
@@ -423,7 +423,49 @@ class Analyzer {
             if (strength>=eventFloor) {
                 result.level[index]=std::max(result.level[index],strength);
                 result.accent[index]=1.f;
+                if (index<8) {
+                    // A short impact remains in two overlapping windows.
+                    // Only reconsider it when another speaker has a new
+                    // onset and their powers moved opposite ways by 12 dB.
+                    if (c.sums[3]>=16.f*c.previous[3])
+                        incoming=std::max(incoming,std::min(onset,scale*c.sums[3]));
+                    if (c.previous[3]>=16.f*c.sums[3] && onset>2.f*scale*c.sums[3]) {
+                        fading|=1u<<i;
+                        // A full-band drop can coexist with a new sound on
+                        // this speaker. Preserve only bands rising by 6 dB
+                        // in this hop, before overwriting the old samples.
+                        if (channels>2) for (unsigned b=0;b<3;++b)
+                            if (bands[index][b]>0 && c.sums[b]>=4.f*c.previous[b])
+                                freshBands[index]|=1u<<b;
+                    }
+                }
             }
+            c.previous=c.sums;
+            c.sums={};
+            c.reported={};
+        }
+        if (fading && incoming>0) for (unsigned i=0;i<channels;++i) {
+            if (!(fading&(1u<<i))) continue;
+            const int index=positions[i];
+            const float current=scale*history[i].previous[3];
+            if (current>2.f*incoming) continue;
+            // The earlier hit has already had a chance to draw. Only its
+            // remaining power may compete with the new direction. Discard
+            // the previous spectrum, retaining distinct new attacks for
+            // the normal spatial spill comparison below.
+            change[index]=level(current);
+            float fresh=0;
+            for (unsigned b=0;b<3;++b) {
+                auto& band=bands[index][b];
+                band=(freshBands[index]&(1u<<b)) ?
+                    std::min({band,current,scale*history[i].previous[b]}) : 0.f;
+                fresh=std::max(fresh,band);
+            }
+            if (fresh>=minimum && 4.f*fresh>=current && level(fresh)>=eventFloor)
+                result.level[index]=level(fresh);
+            else if (current*4.f<incoming || change[index]<eventFloor)
+                result.level[index]=result.accent[index]=0;
+            else result.level[index]=change[index];
         }
         if (stereo) {
             // A swell in the lower frequencies can bury a short sound in
@@ -448,6 +490,14 @@ class Analyzer {
             // the attack is clearly below the old sound, and the increase
             // alone beats the other channel's entire power by at least 6 dB.
             const bool rose[]{change[7]>=eventFloor,change[3]>=eventFloor};
+            // When a centered hit straddles two hops, the entire 16 ms
+            // comparison and the latest hop agree within 1 dB. One ear
+            // can still be masked by its older, much louder reference.
+            const auto balanced=[](float a,float b) {
+                return std::min(a,b)>=.8f*std::max(a,b);
+            };
+            const bool sharedTail=balanced(powerLR[0],powerLR[1]) &&
+                balanced(history[0].previous[3],history[1].previous[3]);
             for (unsigned i=0;i<2;++i) {
                 auto& dip=stereoDip[i];
                 const int sectorIndex=positions[i];
@@ -455,7 +505,15 @@ class Analyzer {
                 // when the other side rose on that exact hop. Otherwise a
                 // later, genuinely new opposite attack must remain visible.
                 if (dip.falling==3 && !rose[1-i]) dip.falling=0;
-                if (dip.falling && residualLR[i]>0) {
+                // If both speakers have dropped back to silence or faint
+                // ambience, the overlapping window mainly contains the
+                // preceding hit. Compare the same interval on both sides
+                // so a centered tail cannot point sideways on release.
+                if (dip.falling && (sharedTail ||
+                        (16.f*scale*history[0].previous[3]<=powerLR[0] &&
+                         16.f*scale*history[1].previous[3]<=powerLR[1])))
+                    change[sectorIndex]=std::max(change[sectorIndex],level(powerLR[i]));
+                else if (dip.falling && residualLR[i]>0) {
                     // A fading engine hum must not hide a distinct attack
                     // on the other speaker. Require a 6 dB lead in a band
                     // within 6 dB of the attack. Compare only this hop's

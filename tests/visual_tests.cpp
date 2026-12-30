@@ -1000,6 +1000,76 @@ void sharedOverlayTests(HWND owner, RECT area) {
                 2 * samples.size());
 }
 
+// Keep changing the live image while the second panel is resized or
+// repainted. A visible Windows desktop is not required for WM_PRINTCLIENT.
+void fittedPanelTests(HWND owner, RECT area) {
+    Visual overlay, first, second;
+    Options o;
+    o.radius=300;
+    o.thickness=30;
+    o.emphasis=3;
+    overlay.show(owner,area,false,o);
+    constexpr RECT full{0,0,420,392};
+    first.showPreview(owner,full,o);
+    second.showPreview(owner,{0,0,396,378},o);
+    Image result(full.right,full.bottom);
+    const auto snapshot=[&]() {
+        std::fill_n(result.data,full.right*full.bottom,0u);
+        SendMessageW(first.handle(),WM_PRINTCLIENT,reinterpret_cast<WPARAM>(result.dc),PRF_CLIENT);
+        GdiFlush();
+        return std::vector<DWORD>(result.data,result.data+full.right*full.bottom);
+    };
+    Frame f;
+    f.running=true; f.channels=8; f.mask=0x63f; f.status=L"Live";
+    int frames=0;
+    for (int style:{0,1,2}) {
+        o.style=style;
+        for (bool events:{false,true}) {
+            f.events=events;
+            for (int i=0;i<8;++i) {
+                f.level.fill(0); f.accent.fill(0);
+                if (i<7) {
+                    f.level[i]=f.accent[i]=1;
+                    f.level[8]=.2f+.1f*i;
+                    f.level[7]=.87f;
+                }
+                overlay.update(f,o,1);
+                first.update(f,o,1,&overlay);
+                second.update(f,o,1,&overlay);
+                const auto before=snapshot();
+                SendMessageW(first.handle(),WM_SYSCOLORCHANGE,0,0);
+                // Retire both source cache entries. The second preview
+                // deliberately keeps its reference to the previous tile.
+                overlay.hide();
+                overlay.show(owner,area,false,o);
+                overlay.update(f,o,1);
+                first.update(f,o,1,&overlay);
+                check(before==snapshot(),"fresh panel has the same guide, cue and caption pixels");
+                ++frames;
+            }
+        }
+    }
+    o.style=0;
+    f.events=false;
+    f.level[3]=1.f;
+    overlay.update(f,o,1);
+    first.update(f,o,1,&overlay);
+    const auto right=snapshot();
+    f.level={};
+    f.level[7]=1.f;
+    first.update(f,o,1,&overlay); // the source still shows right
+    const auto left=snapshot();
+    check(left!=right,"mismatched source cannot present the old direction");
+    overlay.hide();
+    first.update(f,o,1,&overlay);
+    check(left==snapshot(),"detached panel preserves the independent image");
+    first.showPreview(owner,{0,0,280,245},o);
+    first.showPreview(owner,full,o);
+    first.update(f,o);
+    check(left==snapshot(),"panel resize preserves current cue");
+    std::printf("PASS  %d live fitted panel repaints, stale direction, detach and resize\n",frames);
+}
+
 // Optional snapshots use the same isolated, premultiplied overlay pixels as
 // the assertions above. No game, audio device or desktop capture is involved.
 void eventSnapshots(HWND owner, LONG left) {
@@ -1143,6 +1213,7 @@ void windowTests() {
     overlay.hide();
     check(!overlay.visible() && !companion.visible() && !IsWindow(first), "destroy display windows");
     sharedOverlayTests(owner, virtualBounds);
+    fittedPanelTests(owner, virtualBounds);
     DestroyWindow(owner);
 }
 } // namespace

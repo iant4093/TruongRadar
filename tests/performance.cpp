@@ -8,10 +8,12 @@
 #include <cstdio>
 #include <filesystem>
 #include <numeric>
+#include <source_location>
 #include <vector>
 #include <roapi.h>
 #ifdef TRUONGRADAR_SCHEDULER
 #include "scheduler.h"
+#include "composition.h"
 #endif
 
 namespace {
@@ -19,9 +21,14 @@ using namespace radar;
 using Clock = std::chrono::steady_clock;
 constexpr int sampleRate=48000;
 const DWORD cpus=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-void require(bool ok) {
+void require(bool ok, std::source_location site=std::source_location::current()) {
     if (!ok) {
-        std::fprintf(stderr,"Benchmark failed (Windows error %lu)\n",GetLastError());
+        const auto error=GetLastError();
+#ifdef TRUONGRADAR_SCHEDULER
+        if (scheduler::timing.window)
+            sprintf_s(scheduler::timing.window->failure,"line %u error %lu",site.line(),error);
+#endif
+        std::fprintf(stderr,"Benchmark failed at line %u (Windows error %lu)\n",site.line(),error);
         std::exit(1);
     }
 }
@@ -147,9 +154,9 @@ struct Workload {
         frame.side=peaks.side;
         frame=envelope.update(std::move(frame),p,now);
         overlay.update(frame,p.view,p.coverage);
-        window.update(frame,p.view);
+        window.update(frame,p.view,0,&overlay);
         if (host) {
-            preview.update(frame,p.view);
+            preview.update(frame,p.view,0,&overlay);
         }
         pump();
     }
@@ -223,6 +230,7 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
 #ifdef TRUONGRADAR_SCHEDULER
     scheduler::end(cpu,late);
     verifyPanels();
+    scheduler::timing.window->composed=work.window.composed()+work.preview.composed();
     // Exercise the fallback outside the timed interval. Applying a fixed
     // alpha to our own layered child prevents another per-pixel upload.
     // The next update must retire it and continue on the parent bitmap.
@@ -244,6 +252,7 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
         pump();
         require(!GetWindow(parent,GW_CHILD) && work.preview.usesBitmapPanel());
     }
+    scheduler::timing.window->verification=composition::verify(work.overlay,work.window,work.preview,work.p.view);
 #endif
     checkBounds();
     const auto mean=std::accumulate(wall.begin(),wall.end(),0.)/count;

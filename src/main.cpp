@@ -367,7 +367,7 @@ public:
             frame.events=mode==4;
             const auto v=opts();
             overlay.update(frame,v,p().coverage);
-            companion.update(frame,v);
+            companion.update(frame,v,0,&overlay);
         }
     }
     Frame sample() {
@@ -429,17 +429,17 @@ public:
             // Use one instant for every view, even if painting the overlay
             // crosses a demo transition. Live audio already has its frame.
             if (live) {
-                overlay.update(frame,v,p().coverage); companion.update(frame,v);
-                if (showPanel) previewPanel.update(frame,v);
+                overlay.update(frame,v,p().coverage); companion.update(frame,v,0,&overlay);
+                if (showPanel) previewPanel.update(frame,v,0,&overlay);
             } else {
                 auto f=sample();
                 if (previewOut) {
                     auto status=std::move(f.status);
                     f.status=L"Visual demo";
-                    overlay.update(f,v,p().coverage); companion.update(f,v);
+                    overlay.update(f,v,p().coverage); companion.update(f,v,0,&overlay);
                     f.status=std::move(status);
                 }
-                if (showPanel) previewPanel.update(f,v);
+                if (showPanel) previewPanel.update(f,v,0,&overlay);
             }
         }
         if (lastStatus!=status() || old.channels!=frame.channels || old.mask!=frame.mask) {
@@ -503,7 +503,7 @@ void Controller::layout() {
     preview=box(left+1,147,mid-left-24,btm-147-110);
     if (page<2) {
         previewPanel.showPreview(hwnd,preview,opts());
-        previewPanel.update(sample(),opts());
+        previewPanel.update(sample(),opts(),0,&overlay);
     } else if (previewPanel.handle()) previewPanel.hide();
     auto previous=std::move(elements);
     elements.clear();
