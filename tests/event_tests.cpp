@@ -39,6 +39,7 @@ unsigned directions(const Frame& frame) {
 
 struct Scene {
     audio::Analyzer analyzer;
+    unsigned sampleRate;
     audio::CueBuffer worker, shared;
     // Exercise a busy UI handoff without a scheduling race.
     struct Gate {
@@ -51,8 +52,8 @@ struct Scene {
     Envelope envelope;
     unsigned elapsed = 0;
 
-    explicit Scene(unsigned channels = 2, DWORD mask = 3, int coverage = 0)
-        : analyzer(rate, channels, mask) {
+    explicit Scene(unsigned channels = 2, DWORD mask = 3, int coverage = 0, unsigned hz = rate)
+        : analyzer(hz, channels, mask), sampleRate(hz) {
         source.channels = static_cast<int>(channels);
         source.mask = mask;
         source.running = true;
@@ -61,7 +62,7 @@ struct Scene {
         profile.application = false;
     }
 
-    uint64_t clockMs() const { return 1000ull + elapsed * 1000ull / rate; }
+    uint64_t clockMs() const { return 1000ull + elapsed * 1000ull / sampleRate; }
 
     void packet(unsigned frames, auto generate) {
         analyzer.setDetection(profile.detection);
@@ -379,39 +380,49 @@ void consecutiveAttacks() {
                 reversed,centered,surround);
 }
 
-void staggeredAttacks() {
+// Preserve the delay in seconds and the waveform frequency as the sample
+// rate changes. At 44.1 kHz a cycle need not span an integer sample count.
+float staggeredTone(unsigned t, unsigned frequency, unsigned hz) {
+    if (hz==rate) return tone(t,frequency);
+    return static_cast<float>(std::sin(2*std::numbers::pi*t*frequency/hz));
+}
+
+void staggeredAttacks(unsigned hz, float polarity) {
+    const unsigned step=(hz+62)/125;
     unsigned checked=0;
     for (unsigned first : {0u,1u})
     for (unsigned frequency : {500u,2000u,8000u})
-    for (unsigned delay : {1u,41u,128u,192u,280u,320u})
+    for (unsigned offset : {1u,41u,128u,192u,280u,320u})
     // Close pans (up to 2.86 dB either way) must stay ambiguous after
     // the attack as well as at onset. Keep clear pans as positive controls.
     for (float ratio : {0.f,.3f,.72f,.8f,1.f,1.25f,1.38f})
     for (float gain : {.025f,.07f}) {
-        Scene scene;
+        Scene scene(2,3,0,hz);
+        const unsigned delay=std::max(1u,offset*hz/rate);
         scene.profile.trail=0;
         const auto input=[=](unsigned t,float* data) {
-            if (t<hop) data[first]=.4f*tone(t,frequency);
-            if (t>=hop+delay && t<2*hop+delay) {
-                data[1-first]=gain*tone(t,frequency);
-                data[first]=ratio*data[1-first];
+            if (t<step) data[first]=.4f*staggeredTone(t,frequency,hz);
+            if (t>=step+delay && t<2*step+delay) {
+                data[1-first]=gain*staggeredTone(t,frequency,hz);
+                data[first]=polarity*ratio*data[1-first];
             }
         };
         const unsigned next=ratio<.5f?(first?left:right):0u;
         // Split the second hop at a packet boundary unrelated to either
         // sound. The analyzer may need the next hop for a late onset.
-        check(directions(scene.draw(hop,input))==(first?right:left),"first staggered hit");
+        check(directions(scene.draw(step,input))==(first?right:left),"first staggered hit");
         scene.packet(77,input);
-        const unsigned a=directions(scene.draw(hop-77,input));
-        const unsigned b=directions(scene.draw(hop,input));
-        const unsigned c=directions(scene.draw(hop,input));
+        const unsigned a=directions(scene.draw(step-77,input));
+        const unsigned b=directions(scene.draw(step,input));
+        const unsigned c=directions(scene.draw(step,input));
         if ((a|b)!=next || (c&~next))
-            std::fprintf(stderr,"Staggered first %u Hz %u delay %u ratio %g gain %g saw %u %u %u\n",
-                         first,frequency,delay,ratio,gain,a,b,c);
+            std::fprintf(stderr,"Staggered at %u Hz first %u tone %u delay %u ratio %g gain %g saw %u %u %u\n",
+                         hz,first,frequency,delay,polarity*ratio,gain,a,b,c);
         check((a|b)==next && !(c&~next),"delayed onset and release respect direction");
         ++checked;
     }
-    std::printf("Staggered stereo attacks: %u center and reversal checks.\n",checked);
+    std::printf("Staggered stereo attacks: %u center and reversal checks at %u Hz, polarity %+.0f.\n",
+                checked,hz,polarity);
 }
 
 void overlappingSurroundBands() {
@@ -444,7 +455,8 @@ void overlappingSurroundBands() {
     std::printf("Overlapping 7.1 attacks: %u adjacent, diagonal and side checks.\n",checked);
 }
 
-void staggeredSurroundAttacks() {
+void staggeredSurroundAttacks(unsigned hz) {
+    const unsigned step=(hz+62)/125;
     // A loud impact is panned across two speakers. A quieter hit starts
     // elsewhere during its second hop and shares its frequency content.
     // The older pan must still reject its own weak copies.
@@ -455,34 +467,35 @@ void staggeredSurroundAttacks() {
     for (unsigned n : {6u,8u})
     for (const auto mix : mixes) {
         if (n==6 && (mix.lead>=6 || mix.pan>=6)) continue;
-        for (unsigned delay : {0u,41u,192u,320u})
+        for (unsigned offset : {0u,41u,192u,320u})
         for (unsigned frequency : {500u,2000u,8000u})
         for (bool concurrent : {false,true})
         for (bool across : {false,true}) {
-            Scene scene(n,n==6 ? 0x3f : 0x63f,1);
+            Scene scene(n,n==6 ? 0x3f : 0x63f,1,hz);
+            const unsigned delay=offset*hz/rate;
             scene.profile.trail=0;
             const unsigned second=across ? mix.opposite : mix.nearby;
             const auto input=[=](unsigned t,float* data) {
-                const auto wave=tone(t,frequency);
+                const auto wave=staggeredTone(t,frequency,hz);
                 data[mix.lead]=.4f*wave;
                 data[mix.pan]=.18f*wave;
-                if (concurrent || t>=hop+delay) data[second]=.055f*wave;
+                if (concurrent || t>=step+delay) data[second]=.055f*wave;
             };
             const auto lead=1u<<sector[mix.lead];
-            check(directions(scene.draw(hop,input))==lead,"first surround pan has a single bearing");
+            check(directions(scene.draw(step,input))==lead,"first surround pan has a single bearing");
             scene.packet(123,input);
-            const auto seen=directions(scene.draw(hop-123,input));
+            const auto seen=directions(scene.draw(step-123,input));
             const bool distinct=across && !concurrent;
             const auto expected=lead|(distinct ? 1u<<sector[second] : 0u);
             if (seen!=expected)
-                std::fprintf(stderr,"Surround %u channels lead %u second %u delay %u %u Hz expected %x saw %x\n",
-                             n,mix.lead,second,delay,frequency,expected,seen);
+                std::fprintf(stderr,"Surround at %u Hz %u channels lead %u second %u delay %u tone %u expected %x saw %x\n",
+                             hz,n,mix.lead,second,delay,frequency,expected,seen);
             check(seen==expected,"isolated late speaker survives the existing pan in its first hop");
             if (distinct) ++hits;
             else ++controls;
         }
     }
-    std::printf("Staggered surround attacks: %u separate hits and %u pan controls.\n",hits,controls);
+    std::printf("Staggered surround attacks: %u separate hits and %u pan controls at %u Hz.\n",hits,controls,hz);
 }
 
 void briefDipAndPacketGap() {
@@ -755,9 +768,12 @@ int wmain() {
     repeatedIdleProbes();
     distinctAttackDuringFade();
     consecutiveAttacks();
-    staggeredAttacks();
+    for (unsigned hz : {44100u,48000u,88200u,96000u,192000u}) {
+        staggeredAttacks(hz,1.f);
+        staggeredAttacks(hz,-1.f);
+        staggeredSurroundAttacks(hz);
+    }
     overlappingSurroundBands();
-    staggeredSurroundAttacks();
     briefDipAndPacketGap();
     detectionBeforeAggregation();
     oneShot();
