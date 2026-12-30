@@ -265,13 +265,18 @@ void cadence(unsigned hz) {
 // and continues changing during every hit, including centered controls.
 void backgroundSweep(unsigned hz) {
     const unsigned step=rate/hz;
-    unsigned correct=0, wrong=0, missed=0, falseSide=0, stray=0;
-    constexpr unsigned trials=480;
-    for (unsigned trial=0; trial<trials; ++trial) {
+    unsigned correct=0, wrong=0, missed=0, falseSide=0, ambiguous=0, stray=0;
+    constexpr unsigned seeds=480, trials=2*seeds;
+    // Keep each background and phase fixed while varying the burst level.
+    // Replay each panned case with just a 1.94 dB lead as a second control.
+    for (const float amplitude : {.075f, .17f})
+    for (const bool close : {false, true})
+    for (unsigned trial=0; trial<seeds; ++trial) {
         Scene scene;
         const unsigned direction=trial%3;
+        if (close && direction==2) continue;
         const unsigned start=rate/2+(trial*307)%step;
-        const float amplitude=trial%2 ? .17f : .075f;
+        const float opposite=close ? .8f : .3f;
         unsigned random=0x936fa91u+trial;
         unsigned seen=0;
         const auto generate=[&](unsigned t, float* pair) {
@@ -282,8 +287,8 @@ void backgroundSweep(unsigned hz) {
             if (t<start || t>=start+6*hop) return;
             random=1664525u*random+1013904223u;
             const float burst=(float(random>>8)/8388608.f-1.f)*amplitude*(1.f-(t-start)/(6.f*hop));
-            pair[0]+=direction==1 ? burst*.3f : burst;
-            pair[1]+=direction==0 ? burst*.3f : burst;
+            pair[0]+=direction==1 ? burst*opposite : burst;
+            pair[1]+=direction==0 ? burst*opposite : burst;
         };
         while (scene.elapsed<start+6*hop+2*step) {
             const auto mask=directions(scene.draw(step,generate));
@@ -291,16 +296,19 @@ void backgroundSweep(unsigned hz) {
                 if (scene.elapsed>=rate/3 && mask) ++stray;
             } else seen|=mask;
         }
-        if (direction==2) {
+        if (close) {
+            if (seen) ++ambiguous;
+        } else if (direction==2) {
             if (seen) ++falseSide;
         } else if (!seen) ++missed;
         else if (seen==(direction==0?left:right)) ++correct;
         else ++wrong;
     }
     std::printf("Variable background at %u Hz: %u/%u correct, %u missed, %u wrong, "
-                "%u/%u centered false sides, %u stray frames.\n",hz,correct,trials*2/3,missed,wrong,falseSide,trials/3,stray);
+                "%u/%u centered false sides, %u/%u near-center false sides, %u stray frames.\n",
+                hz,correct,trials*2/3,missed,wrong,falseSide,trials/3,ambiguous,trials*2/3,stray);
     std::fflush(stdout);
-    check(!wrong && !falseSide && !stray && correct==trials*2/3, "known bursts over varying stereo levels");
+    check(!wrong && !falseSide && !ambiguous && !stray && correct==trials*2/3, "known bursts over varying stereo levels");
 }
 } // namespace
 
