@@ -8,6 +8,7 @@
 #include <shlobj.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <cmath>
@@ -565,14 +566,18 @@ struct ArcMap {
     std::array<Sector,8> sectors{};
     float cx{}, cy{}, radius=-1.f, pad{};
     int stride{}, height{};
+    bool wide{};
     unsigned total{};
 
-    Sector* prepare(float x, float y, const Layout& box, int w, int h, float angle, float nx, float ny) {
-        // Include maximum stroke, emphasis, contrast and antialiasing.
-        const float margin=std::max(.58f*box.weight,1.5f*box.scale)+5.f*std::max(1.f,box.scale)+.51f;
-        if (cx!=x || cy!=y || radius!=box.radius || pad!=margin || stride!=w || height!=h) {
+    Sector* prepare(float x, float y, const Layout& box, int w, int h, float angle, float nx, float ny,
+                    bool emphasis, bool stereo) {
+        // Size the annulus to the largest stroke this layout can actually
+        // draw. Stereo spans more than one sector, but only on the sides.
+        const float outline=box.highContrast ? 1.5f : (emphasis ? 2.f : 1.f);
+        const float margin=std::max(.58f*box.weight,1.5f*box.scale)+2.5f*outline*std::max(1.f,box.scale)+.51f;
+        if (cx!=x || cy!=y || radius!=box.radius || pad!=margin || stride!=w || height!=h || wide!=stereo) {
             sectors={}; total=0;
-            cx=x; cy=y; radius=box.radius; pad=margin; stride=w; height=h;
+            cx=x; cy=y; radius=box.radius; pad=margin; stride=w; height=h; wide=stereo;
         }
         if (radius>500 || radius<3.f*margin) return nullptr;
         const int slot=static_cast<int>(std::round(angle*(4.f/pi)))+1;
@@ -580,8 +585,8 @@ struct ArcMap {
         if (s.attempted) return s.pixels ? &s : nullptr;
         s.attempted=true;
         const float outer=radius+pad, inner=radius-pad;
-        const float maxSpan=(slot==3 || slot==7) ? .781f : .347f;
-        const float maxAngle=maxSpan+std::asin((5.f*std::max(1.f,box.scale)+.51f)/inner);
+        const float maxSpan=wide && (slot==3 || slot==7) ? .781f : .347f;
+        const float maxAngle=maxSpan+std::asin((2.5f*outline*std::max(1.f,box.scale)+.51f)/inner);
         s.step=maxAngle/buckets;
         // Walk only the part of each scanline inside the annulus. Build
         // on first use of each speaker. Keep memory bounded per surface.
@@ -637,6 +642,7 @@ struct OverlayCanvas {
     int w, h;
     Point origin;
     ArcMap& arcs;
+    bool emphasis, stereo;
 
     static DWORD pack(Color c, float coverage = 1.f) {
         const float a = c.a * coverage * 255.f;
@@ -996,7 +1002,7 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
         }
         shade(offset,d);
     };
-    auto* sector=cv.arcs.prepare(cx,cy,box,cv.w,cv.h,angle,nx,ny);
+    auto* sector=cv.arcs.prepare(cx,cy,box,cv.w,cv.h,angle,nx,ny,cv.emphasis,cv.stereo);
     if (sector && pad<=cv.arcs.pad) {
         const float margin=std::asin((reach+.005f)/minD);
         const auto& ends=sector->end;
@@ -1126,7 +1132,8 @@ struct Layer {
         if (!resize({region.right - region.left, region.bottom - region.top})) return false;
         std::fill_n(bits, static_cast<size_t>(size.cx) * size.cy, 0u);
         OverlayCanvas cv{bits, static_cast<int>(size.cx), static_cast<int>(size.cy),
-                         {static_cast<float>(region.left), static_cast<float>(region.top)}, arcs};
+                         {static_cast<float>(region.left), static_cast<float>(region.top)},
+                         arcs,o.emphasis!=0,frame.channels==2};
         paintCues(cv, box, frame, o, sectors);
         return submit({screen.left + region.left, screen.top + region.top});
     }
@@ -1440,7 +1447,8 @@ struct Visual::Impl {
                 std::copy_n(guides.bits+offset,cueBounds.right-cueBounds.left,panel.bits+offset);
             }
         }
-        OverlayCanvas cv{panel.bits,static_cast<int>(size.cx),static_cast<int>(size.cy),{},panel.arcs};
+        OverlayCanvas cv{panel.bits,static_cast<int>(size.cx),static_cast<int>(size.cy),{},
+                         panel.arcs,opts.emphasis!=0,frame.channels==2};
         paintCues(cv,box,frame,opts);
         // Only composite glyphs at pixels restored above, otherwise the
         // antialiased edges of a static caption would darken or brighten.

@@ -133,9 +133,19 @@ jobs:
             if ($paced.timing -ne 'paced') { throw "Missing timed run" }
             $results += $paced
           }
+          # Keep the original stereo checks and also time the two heaviest
+          # 7.1 presentations at full refresh with all three views active.
+          foreach ($response in 0,4) {
+            $csv = & $exe 15 60 1 1 2 0 $response 8 1080
+            if ($LASTEXITCODE) { throw "Timed surround run failed" }
+            $paced = $csv | ConvertFrom-Csv
+            if ($paced.timing -ne 'paced' -or $paced.preview -ne '1' -or
+                $paced.channels -ne '8' -or $paced.destination -ne '2') { throw "Missing timed surround run" }
+            $results += $paced
+          }
           $results | Select-Object @{n='logical_processors';e={$cores}},* |
             Export-Csv -NoTypeInformation -Path performance.csv
-          "Hosted Windows runner with $cores logical processors. Replay projects process CPU at the target rate. Timed stereo uses Clear side and New sounds on screen edges. Both use synthetic audio and offscreen drawing." >> $env:GITHUB_STEP_SUMMARY
+          "Hosted Windows runner with $cores logical processors. Replay projects process CPU at the target rate. Timed stereo uses Clear side and New sounds on screen edges. Timed 7.1 uses Balanced and New sounds with arcs on all three views. All use synthetic audio and offscreen drawing." >> $env:GITHUB_STEP_SUMMARY
           foreach ($group in ($results | Group-Object timing,response)) {
             $high = $group.Group | Sort-Object { [double]$_.cpu_pct } -Descending | Select-Object -First 1
             $late = ($group.Group | Measure-Object submit_over_budget -Sum).Sum
