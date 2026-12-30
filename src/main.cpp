@@ -433,11 +433,13 @@ public:
                 if (showPanel) previewPanel.update(frame,v);
             } else {
                 auto f=sample();
-                if (showPanel) previewPanel.update(f,v);
                 if (previewOut) {
+                    auto status=std::move(f.status);
                     f.status=L"Visual demo";
                     overlay.update(f,v,p().coverage); companion.update(f,v);
+                    f.status=std::move(status);
                 }
+                if (showPanel) previewPanel.update(f,v);
             }
         }
         if (lastStatus!=status() || old.channels!=frame.channels || old.mask!=frame.mask) {

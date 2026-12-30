@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([switch]$Test,[ValidateSet('x64','arm64')][string]$Arch = 'x64',[switch]$Benchmark,[switch]$OpenALTest)
+param([switch]$Test,[ValidateSet('x64','arm64')][string]$Arch = 'x64',[switch]$Benchmark,[switch]$OpenALTest,
+      [switch]$HostedScheduler)
 $ErrorActionPreference = 'Stop'
 $Arch = $Arch.ToLowerInvariant()
 $nativeArm = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64'
@@ -33,6 +34,17 @@ try {
     $link = @('/guard:cf','/DYNAMICBASE','/NXCOMPAT','/OPT:REF','/OPT:ICF','/INCREMENTAL:NO','user32.lib','gdi32.lib','shell32.lib','ole32.lib','uuid.lib','advapi32.lib','windowsapp.lib')
     & rc.exe /nologo "/fo$obj\app.res" assets\app.rc
     if ($LASTEXITCODE) { throw 'Resource compiler failed' }
+    if ($HostedScheduler) {
+        if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') {
+            throw 'The scheduler diagnostic is only available on a GitHub-hosted runner.'
+        }
+        # This separate test harness never links into the app or the standard benchmark.
+        $dir = (New-Item -ItemType Directory -Force -Path "$obj\scheduler").FullName
+        $testFlags = $flags | Where-Object { $_ -notlike '/Fo*' }
+        & cl.exe @testFlags /DTRUONGRADAR_BENCHMARK /DTRUONGRADAR_SCHEDULER "/Fo$dir\" tests\performance.cpp src\visual.cpp "/Fe$dir\scheduler.exe" /link /MANIFEST:EMBED /MANIFESTINPUT:assets\app.manifest @link
+        if ($LASTEXITCODE) { throw 'Scheduler test build failed' }
+        return
+    }
     $sources = (Get-ChildItem -Path src\*.cpp).FullName
     & cl.exe @flags /MP /c @sources
     if ($LASTEXITCODE) { throw 'C++ compilation failed' }

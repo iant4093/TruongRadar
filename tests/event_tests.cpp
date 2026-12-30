@@ -249,6 +249,42 @@ void partialTransitions() {
     std::printf("Partial stereo transitions: %u passed, including resumed packets.\n",count);
 }
 
+void distinctAttackDuringFade() {
+    enum class Mix { OneSide, Centered, NearCenter, WeakBand };
+    for (unsigned bed : {0u,1u})
+    for (unsigned frequency : {125u,8000u})
+    for (auto mix : {Mix::OneSide,Mix::Centered,Mix::NearCenter,Mix::WeakBand}) {
+        Scene scene;
+        scene.profile.trail=0;
+        const auto input=[=](unsigned t,float* pair) {
+            const float drone=(t<rate ? .4f : .34f)*tone(t,frequency);
+            pair[bed]=drone;
+            if (t<rate || t>=rate+hop) return;
+            // The opposite attack lasts only one hop. Its strongest band
+            // is far from the sustained tone that just dropped by 1.4 dB.
+            const float hit=.09f*tone(t,frequency==125 ? 8000 : 125);
+            pair[1-bed]=hit;
+            if (mix==Mix::Centered) pair[bed]+=hit;
+            if (mix==Mix::NearCenter) pair[bed]+=.8f*hit;
+            // A faint extra band must not turn a predominantly centered
+            // attack into a direction just because that band is one-sided.
+            if (mix==Mix::WeakBand) pair[1-bed]+=drone;
+        };
+        scene.draw(rate,input);
+        const int expected=mix==Mix::OneSide ? (bed ? 7 : 3) : 0;
+        const unsigned mask=expected ? 1u<<expected : 0u;
+        scene.packet(hop/2,input);
+        audio::Cues tail;
+        check(scene.analyzer.takeTail(4,tail) && tail.side.index==expected,
+              "a short opposite attack during a fade must preserve its band balance");
+        check(directions(scene.draw(hop/2,input))==mask,
+              "a distinct attack during a fade reaches the correct edge in one hop");
+        for (int i=0;i<2;++i)
+            check(!(directions(scene.draw(hop,input))&~mask),
+                  "a fading bed cannot reverse or uncenter an attack");
+    }
+}
+
 void briefDipAndPacketGap() {
     // A 24 ms dip produces just two complete low-power windows. It must
     // not re-arm detection when the previous tone returns.
@@ -516,6 +552,7 @@ int wmain() {
     repeatedHits("Direct transitions",{0},{.04f,.07f,.12f,.16f,.20f,.25f,.26f,.27f,
                  .28f,.29f,.30f,.31f,.32f,.33f,.34f,.35f},true);
     partialTransitions();
+    distinctAttackDuringFade();
     briefDipAndPacketGap();
     detectionBeforeAggregation();
     oneShot();

@@ -30,6 +30,10 @@ on:
         description: Measure offscreen CPU and draw times for all responses on both runners
         type: boolean
         default: false
+      scheduled_cpu:
+        description: Measure visible 7.1 views with in-memory Windows context switch events on hosted runners
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,6 +43,57 @@ concurrency:
   cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish) }}
 
 jobs:
+  scheduler:
+    name: Visible 7.1 on ${{ matrix.arch }}
+    if: github.event_name == 'workflow_dispatch' && inputs.scheduled_cpu
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x64, runner: windows-2025}
+          - {arch: arm64, runner: windows-11-vs2026-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check scheduled time for the isolated benchmark process
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          TRUONGRADAR_SCHEDULER: '1'
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne $env:TARGET_ARCH) {
+            throw 'Expected a disposable native Windows runner'
+          }
+          ./build.ps1 -Arch $env:TARGET_ARCH -HostedScheduler
+          $exe = "./build/$env:TARGET_ARCH/scheduler/scheduler.exe"
+          Add-Type -AssemblyName System.Windows.Forms
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $cases = foreach ($style in 0,1,2) {
+            foreach ($response in 0,1,2,3,4) {
+              $csv = & $exe 15 60 1 1 2 $style $response 8 $bounds.Height 0 --scheduler
+              if ($LASTEXITCODE) { throw 'Visible benchmark failed' }
+              $row = $csv | ConvertFrom-Csv
+              if (@($row).Count -ne 1 -or $row.status -ne 'ok' -or $row.style -ne $style -or
+                  $row.response -ne $response -or $row.frames -ne 900 -or [int]$row.threads -lt 1 -or
+                  [double]$row.scheduled_pct -le 0 -or [double]$row.elapsed_ms -le 0) {
+                throw "Incomplete scheduling data for style $style, response $response (error $($row.error))"
+              }
+              $row | Select-Object @{n='width';e={$bounds.Width}},@{n='height';e={$bounds.Height}},*
+            }
+          }
+          $cases | Export-Csv -NoTypeInformation -Path scheduler.csv
+          $peak = ($cases | ForEach-Object { [double]$_.scheduled_pct } | Measure-Object -Maximum).Maximum
+          "The three visible views ran on a $($bounds.Width) × $($bounds.Height) virtual desktop. Highest mean scheduled CPU across 15 cases was $peak%." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduler-${{ matrix.arch }}
+          path: scheduler.csv
+          if-no-files-found: error
+          retention-days: 14
+
   build:
     name: Windows ${{ matrix.arch }}
     strategy:

@@ -10,6 +10,9 @@
 #include <numeric>
 #include <vector>
 #include <roapi.h>
+#ifdef TRUONGRADAR_SCHEDULER
+#include "scheduler.h"
+#endif
 
 namespace {
 using namespace radar;
@@ -46,10 +49,14 @@ void pump() {
     while (PeekMessageW(&m,nullptr,0,0,PM_REMOVE)) DispatchMessageW(&m);
 }
 void checkBounds() {
+#ifdef TRUONGRADAR_SCHEDULER
+    require(scheduler::hosted() && scheduler::timing.window);
+#else
     EnumThreadWindows(GetCurrentThreadId(),[](HWND h,LPARAM)->BOOL {
         require(!IsWindowVisible(h)||!MonitorFromWindow(h,MONITOR_DEFAULTTONULL));
         return TRUE;
     },0);
+#endif
 }
 void wait(Cadence& cadence,Clock::duration& inWait) {
     const HANDLE timer=cadence.handle();
@@ -111,8 +118,9 @@ struct Workload {
             require(window.visible());
         }
         if (showPreview) {
+            const int x=area.left+(area.left==0 ? 500 : 0);
             host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"",
-                WS_POPUP|WS_CLIPCHILDREN,area.left,0,panel.right,panel.bottom,
+                WS_POPUP|WS_CLIPCHILDREN,x,0,panel.right,panel.bottom,
                 nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
             require(host!=nullptr);
             ShowWindow(host,SW_SHOWNOACTIVATE);
@@ -152,6 +160,20 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
     auto draw=[&]{work.submit(++frame*1000ull/hz);};
     for (int i=0;i<45;++i) draw();
     checkBounds();
+#ifdef TRUONGRADAR_SCHEDULER
+    // A hidden or clipped panel can make the final transfer free. Verify
+    // that both destinations have a real, fully drawable client area.
+    for (auto* view : {&work.window,&work.preview}) {
+        RECT visible{},client{};
+        HWND h=view->handle();
+        HDC dc=GetDC(h);
+        require(dc!=nullptr);
+        const int clip=GetClipBox(dc,&visible);
+        ReleaseDC(h,dc);
+        require(GetClientRect(h,&client) && !IsRectEmpty(&client));
+        require(clip==SIMPLEREGION && EqualRect(&visible,&client));
+    }
+#endif
     const int count=seconds*hz;
     std::vector<double> wall(count),gap(count);
     Cadence cadence;
@@ -159,6 +181,9 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
     auto previous=Clock::now();
     auto cpu=cpuTime();
     auto workCycles=cycles();
+#ifdef TRUONGRADAR_SCHEDULER
+    scheduler::begin();
+#endif
     const auto start=Clock::now();
     int late=0,longGaps=0;
     Clock::duration inWait{};
@@ -182,6 +207,9 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
     const double elapsed=milliseconds(Clock::now()-start);
     workCycles=cycles()-workCycles;
     cpu=cpuTime()-cpu;
+#ifdef TRUONGRADAR_SCHEDULER
+    scheduler::end(cpu,late);
+#endif
     checkBounds();
     const auto mean=std::accumulate(wall.begin(),wall.end(),0.)/count;
     std::sort(wall.begin(),wall.end());
@@ -205,6 +233,10 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
 }
 
 int wmain(int argc,wchar_t** argv) {
+#ifdef TRUONGRADAR_SCHEDULER
+    if (const int rc=scheduler::entry(argc,argv);rc>=0) return rc;
+    checkBounds();
+#endif
     require(SUCCEEDED(RoInitialize(RO_INIT_SINGLETHREADED)));
     const auto dir=std::filesystem::temp_directory_path()/
         (L"TruongRadar-perf-"+std::to_wstring(GetCurrentProcessId()));
@@ -220,9 +252,15 @@ int wmain(int argc,wchar_t** argv) {
     const int height=arg(9,1080);
     require(height>=720 && height<=4320);
     const bool large=arg(10,0)!=0;
+#ifdef TRUONGRADAR_SCHEDULER
+    RECT area{0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};
+    require(area.bottom==height && area.right>=920 && area.bottom>=480);
+    require(destination==2 && preview && style>=0 && mode>=0 && channels==8 && paced);
+#else
     const LONG left=GetSystemMetrics(SM_XVIRTUALSCREEN)+GetSystemMetrics(SM_CXVIRTUALSCREEN)+512;
     RECT area{left,0,left+height*16/9,height};
     require(!MonitorFromRect(&area,MONITOR_DEFAULTTONULL));
+#endif
     std::puts("timing,hz,channels,destination,style,response,preview,cpu_pct,mcycles_per_frame,"
               "median_ms,p95_ms,p95_gap_ms,hz_observed,submit_over_budget,height,large,seconds,bitmap_panels,"
               "frames,elapsed_ms,cpu_ms,mean_draw_ms,outside_wait_wall_pct,wait_mcycles_per_frame,gaps_over_1_5_frames");

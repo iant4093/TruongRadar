@@ -1646,7 +1646,7 @@ struct Visual::Impl {
             (companion && caption!=panelLabel(frame))) return false;
         const auto dc=GetDC(window);
         if (!dc) return false;
-#ifndef TRUONGRADAR_BENCHMARK
+#if !defined(TRUONGRADAR_BENCHMARK) || defined(TRUONGRADAR_SCHEDULER)
         RECT clip{};
         if (GetClipBox(dc,&clip)==NULLREGION) {
             ReleaseDC(window,dc);
@@ -1715,7 +1715,7 @@ struct Visual::Impl {
                 softwarePanel=FAILED(graphics().factory->CreateHwndRenderTarget(props,windowProps,&target));
         }
         if (softwarePanel) {
-#ifndef TRUONGRADAR_BENCHMARK
+#if !defined(TRUONGRADAR_BENCHMARK) || defined(TRUONGRADAR_SCHEDULER)
             RECT clip{};
             if (GetClipBox(dc,&clip)==NULLREGION) return;
 #endif
@@ -2057,7 +2057,7 @@ void Visual::update(const Frame& frame, const Options& opts, int coverage) {
         // A covered live panel can keep its latest data without submitting
         // another frame. Recheck every tick, even after the signal settles.
         // Offscreen benchmarks must still perform all drawing work.
-#ifndef TRUONGRADAR_BENCHMARK
+#if !defined(TRUONGRADAR_BENCHMARK) || defined(TRUONGRADAR_SCHEDULER)
         if (v.target && frame.running && frame.status != L"Visual demo" &&
             frame.status != L"Silent preview" &&
             (v.target->CheckWindowState() & D2D1_WINDOW_STATE_OCCLUDED)) {

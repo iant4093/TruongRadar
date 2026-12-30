@@ -455,8 +455,23 @@ class Analyzer {
                 // when the other side rose on that exact hop. Otherwise a
                 // later, genuinely new opposite attack must remain visible.
                 if (dip.falling==3 && !rose[1-i]) dip.falling=0;
-                if (dip.falling && residualLR[i]>0)
-                    change[sectorIndex]=std::max(change[sectorIndex],level(residualLR[i]));
+                if (dip.falling && residualLR[i]>0) {
+                    // A fading engine hum must not hide a distinct attack
+                    // on the other speaker. Require a 6 dB lead in a band
+                    // within 6 dB of the attack. Compare only this hop's
+                    // samples (the unreported portion on a tail probe).
+                    const int opposite=positions[1-i];
+                    bool distinct=false;
+                    if (result.level[opposite]>0) for (size_t b=0;b<3;++b) {
+                        const float attack=std::min(bands[opposite][b],scale*history[1-i].previous[b]);
+                        if (attack>=minimum && attack>=4.f*scale*history[i].previous[b] &&
+                            level(attack)>=std::max(eventFloor,result.level[opposite]-6.f/72.f)) {
+                            distinct=true;
+                            break;
+                        }
+                    }
+                    if (!distinct) change[sectorIndex]=std::max(change[sectorIndex],level(residualLR[i]));
+                }
                 if (!dip.remaining || powerLR[i]<=dip.low) continue;
                 const auto rise=powerLR[i]-dip.low;
                 const float strength=level(rise);
