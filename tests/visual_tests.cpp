@@ -425,6 +425,81 @@ void checkMarker(const Image& image, double cx, double cy, int dx, int dy) {
     check(tip > 2 && wingA > 3 && wingB > 3, "outward tip and two distinct trailing wings");
 }
 
+// Let a single cache age over an entire sequence before comparing against
+// independent cold draws. This catches even a single stale pixel in an old
+// sector, a fading accent, an antialiased overlap or a companion caption.
+void checkMotion(const char* view, bool large, auto capture) {
+    std::vector<Frame> frames;
+    Frame f;
+    f.running = true;
+    f.status = L"Live";
+    f.channels = 2;
+    f.mask = 3;
+    f.level[3] = f.level[7] = 1.f;
+    frames.push_back(f);
+    // A level change can change the opposite side's emphasis too.
+    for (float left : {.93f, .28f, .0041f, .004f, 0.f}) {
+        f.level[7] = left;
+        frames.push_back(f);
+    }
+    f.channels = 8;
+    f.mask = 0x63f;
+    f.level = {.95f,.36f,.81f,.56f,.84f,0.f,.96f,.48f,.73f};
+    f.accent.fill(.8f);
+    frames.push_back(f);
+    for (bool events : {false, true}) {
+        f.events = events;
+        // Update every sector over a few draws. Some levels remain fixed
+        // while their accent or a neighboring sector changes.
+        for (int i = 0; i < 5; ++i) {
+            f.accent[7] = i * .25f;
+            f.level[i] = .1f * (i + 1);
+            f.level[8] = 1.f - i * .25f;
+            frames.push_back(f);
+        }
+        f.level = {};
+        f.level[0] = .92f;
+        f.level[4] = .48f;
+        frames.push_back(f);
+        frames.push_back(f); // no change, including the caption
+    }
+    f.status = L"Waiting for sound";
+    frames.push_back(f);
+    f.level = {};
+    frames.push_back(f);
+    f.status = L"Live";
+    f.level[6] = .64f;
+    frames.push_back(f);
+
+    for (int style : {0, 1, 2}) {
+        Options opts;
+        opts.style = style;
+        opts.emphasis = 3;
+        if (large) {
+            opts.radius = 300;
+            opts.thickness = 30;
+            opts.x = -67;
+            opts.y = 31;
+        }
+        std::vector<std::vector<DWORD>> warm;
+        for (const auto& frame : frames)
+            warm.push_back(capture(frame, opts, false));
+        check(warm.front() != warm.back(), "motion sequence changes the image");
+        for (size_t i = 0; i < frames.size(); ++i) {
+            const auto fresh = capture(frames[i], opts, true);
+            const auto mismatch = std::mismatch(warm[i].begin(), warm[i].end(), fresh.begin());
+            if (mismatch.first == warm[i].end()) continue;
+            const auto pixel = mismatch.first - warm[i].begin();
+            std::fprintf(stderr, "%s style %d large %d frame %zu at (%td,%td): cached %08lx fresh %08lx\n",
+                         view, style, int(large), i, pixel % width, pixel / width,
+                         *mismatch.first, *mismatch.second);
+            check(false, "moving cues match a full redraw at every pixel");
+        }
+    }
+    std::printf("PASS  %zu %s frames compared to fresh renders, large %d\n",
+                frames.size() * 3, view, int(large));
+}
+
 void overlayPixelTests(HWND owner, LONG left, bool large) {
     const RECT area{left, 0, left + width, height};
     check(!MonitorFromRect(&area, MONITOR_DEFAULTTONULL), "overlay test is offscreen");
@@ -593,6 +668,13 @@ void overlayPixelTests(HWND owner, LONG left, bool large) {
     f.failed = true;
     draw();
     check(blank(), "failed input clears all strips");
+    checkMotion("overlay", large, [&](const Frame& next, const Options& options, bool reset) {
+        if (reset) overlay.hide();
+        if (!overlay.handle()) overlay.show(owner, area, false, options);
+        overlay.update(next, options, 1);
+        overlayPixels(image, area);
+        return std::vector<DWORD>(image.data, image.data + width * height);
+    });
 }
 
 void stereoOverlayTests(HWND owner, LONG left) {
@@ -757,6 +839,15 @@ void panelPixelTests(Visual& panel, bool caption) {
         SendMessageW(window, WM_SYSCOLORCHANGE, 0, 0);
         check(pixels() == clear, "idle caption and guides survive a partial redraw");
     }
+    for (bool large : {false, true}) {
+        checkMotion(caption ? "companion" : "preview", large,
+                    [&](const Frame& next, const Options& options, bool reset) {
+            if (reset) SendMessageW(window, WM_SYSCOLORCHANGE, 0, 0);
+            frame = next;
+            opts = options;
+            return pixels();
+        });
+    }
 }
 
 // Optional snapshots use the same isolated, premultiplied overlay pixels as
@@ -880,7 +971,7 @@ void windowTests() {
     GetWindowRect(pane, &current);
     panelPixelTests(companion, true);
     Visual preview;
-    preview.showPreview(pane, {0,0,width,height}, {});
+    preview.showPreview(pane, {0,0,width - 3,height - 5}, {});
     panelPixelTests(preview, false);
     // Exceed the small-panel cache limit, then return to the original size.
     preview.showPreview(pane, {0,0,1200,960}, {});
