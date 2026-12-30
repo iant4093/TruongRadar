@@ -399,11 +399,15 @@ class Analyzer {
             // Do not let the LFE/unknown slot vote for or suppress a bearing.
             unsigned active=0;
             float highest=0;
-            std::array<float,3> strongest{};
+            std::array<float,3> strongest{}, runnerUp{};
             for (size_t i=0;i<8;++i) if (result.level[i]>0) {
                 active|=1u<<i;
                 highest=std::max(highest,result.level[i]);
-                for (size_t b=0;b<3;++b) strongest[b]=std::max(strongest[b],bands[i][b]);
+                for (size_t b=0;b<3;++b) {
+                    const float power=bands[i][b];
+                    runnerUp[b]=std::max(runnerUp[b],std::min(power,strongest[b]));
+                    strongest[b]=std::max(strongest[b],power);
+                }
             }
             // A source between two adjacent speakers can give a much
             // quieter copy to the neighbor. Left and right can also create
@@ -412,7 +416,8 @@ class Analyzer {
             const bool neighbors=(active&((active<<1)|(active>>7))) || active==0x50 || active==0x05;
             // Keep closely matched speakers (within 3 dB for a pair or
             // 2 dB for wider spreads). A quieter source can also qualify
-            // by leading in a band that contributes to its own hit.
+            // by leading by at least 3 dB in a meaningful band. A marginal
+            // spectral lead is common when the mixer filters a center copy.
             const bool spread=std::popcount(active)>=3;
             const float margin=spread ? 2.f/72.f : 3.f/72.f;
             if (neighbors || spread) for (size_t i=0;i<8;++i) {
@@ -420,7 +425,7 @@ class Analyzer {
                 bool distinct=false;
                 for (size_t b=0;b<3;++b) {
                     const auto power=bands[i][b];
-                    if (power>=minimum && power==strongest[b] &&
+                    if (power>=minimum && power==strongest[b] && power>=2.f*runnerUp[b] &&
                         level(power)>=result.level[i]-6.f/72.f) distinct=true;
                 }
                 if (!distinct) result.level[i]=result.accent[i]=0;

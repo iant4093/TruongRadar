@@ -100,7 +100,7 @@ struct OpenALMix {
 #endif
 
 // Use off-grid packet boundaries, independent of analysis and refresh clocks.
-unsigned read(const Samples& pcm,unsigned n,unsigned mask,unsigned hz) {
+unsigned read(const Samples& pcm,unsigned n,unsigned mask,unsigned hz,bool trace=false) {
     audio::Analyzer detector(rate,n,mask);
     audio::CueBuffer queue;
     Envelope envelope;
@@ -115,8 +115,14 @@ unsigned read(const Samples& pcm,unsigned n,unsigned mask,unsigned hz) {
             audio::Cues current,peaks;
             const auto* bytes=reinterpret_cast<const unsigned char*>(pcm.data()+pos*n);
             pos+=count;
-            if (detector.consume(bytes,count,audio::Encoding::F32,sizeof(float),4,current,peaks))
+            if (detector.consume(bytes,count,audio::Encoding::F32,sizeof(float),4,current,peaks)) {
+                if (trace && peaks.active()) {
+                    std::printf("  Draw at sample %u, sector onset levels in dB:",pos);
+                    for (const float value : peaks.level) std::printf(" %.1f",72.f*(value-1));
+                    std::puts("");
+                }
                 queue.append(current,peaks,1000+pos*1000/rate);
+            }
         }
         const auto now=1000+end*1000/rate;
         const auto cues=queue.take(now);
@@ -210,6 +216,7 @@ void offAxis(const char* name) {
                                 name,n,degrees,hz,principal,seen);
                     for (unsigned k=0;k<n;++k) std::printf(" %.1f",10*std::log10(power[k]/ *loud+1.e-9));
                     std::puts("");
+                    if (hz==60) read(pcm,n,mask,hz,true);
                 }
             }
         }
