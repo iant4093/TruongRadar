@@ -397,15 +397,21 @@ class Analyzer {
             // Compare only concurrent onsets, before aggregating peaks. Keep
             // independent hits that stand out in a different frequency band.
             // Do not let the LFE/unknown slot vote for or suppress a bearing.
-            unsigned countActive=0;
+            unsigned active=0;
             float highest=0;
             std::array<float,3> strongest{};
             for (size_t i=0;i<8;++i) if (result.level[i]>0) {
-                ++countActive;
+                active|=1u<<i;
                 highest=std::max(highest,result.level[i]);
                 for (size_t b=0;b<3;++b) strongest[b]=std::max(strongest[b],bands[i][b]);
             }
-            if (countActive>=3) for (size_t i=0;i<8;++i) {
+            // A source between two adjacent speakers can give a much
+            // quieter copy to the neighbor. Rear left/right are neighbors
+            // on standard layouts without a rear center. Preserve isolated
+            // pairs across the room, even when their spectra are similar.
+            const bool neighbors=(active&((active<<1)|(active>>7))) ||
+                (active==0x50 && std::find(positions.begin(),positions.begin()+channels,5)==positions.begin()+channels);
+            if (neighbors || std::popcount(active)>=3) for (size_t i=0;i<8;++i) {
                 if (!result.level[i] || result.level[i]>=highest-6.f/72.f) continue;
                 bool distinct=false;
                 for (size_t b=0;b<3;++b) {

@@ -329,6 +329,12 @@ void routing() {
         data[5]=.04f*tone(t,1000);
     });
     check(directions(both)==((1u<<0)|(1u<<4)), "two independent speakers retain their own levels");
+    Scene behind(8,0x63f,1);
+    auto rear=behind.draw(hop,[](unsigned t,float* data) {
+        data[4]=.4f*tone(t,1000);
+        data[5]=.04f*tone(t,1000);
+    });
+    check(directions(rear)==1u<<6, "a weak rear pan copy does not create a second bearing");
 }
 
 void cadence(unsigned hz) {
