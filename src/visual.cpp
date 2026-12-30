@@ -563,10 +563,11 @@ struct ArcMap {
         int offset[4];
     };
     struct Cap { float along, normal; };
-    static constexpr unsigned buckets = 48;
+    static constexpr unsigned buckets=48, radialBins=32;
     struct Sector {
         std::unique_ptr<Block[]> blocks;
         std::unique_ptr<Cap[]> caps;
+        std::unique_ptr<unsigned[]> cut;
         std::array<unsigned,buckets+1> end{};
         bool attempted{};
         float step{};
@@ -636,7 +637,6 @@ struct ArcMap {
         total+=count;
         // In thick arcs, group the solid interior and outside pixels so
         // four neighboring samples often need only a fill or no work.
-        constexpr unsigned radialBins=8;
         const unsigned bins=box.weight>=14 ? radialBins : 1;
         std::array<unsigned,buckets*radialBins+1> starts{};
         const auto bucket=[&](float theta,float error) {
@@ -653,6 +653,10 @@ struct ArcMap {
         });
         for (unsigned k=1;k<=buckets*bins;++k) starts[k]+=starts[k-1];
         for (unsigned k=1;k<=buckets;++k) s.end[k]=starts[k*bins];
+        if (bins>1) {
+            s.cut.reset(new(std::nothrow) unsigned[buckets*radialBins+1]);
+            if (s.cut) std::copy_n(starts.begin(),buckets*radialBins+1,s.cut.get());
+        }
         for (unsigned k=0;k<count;++k) {
             const auto& sample=samples[k];
             const unsigned index=starts[bucket(sample.theta,sample.error)]++;
@@ -1046,52 +1050,79 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
         using namespace DirectX;
         const auto halfV=XMVectorReplicate(half), taperV=XMVectorReplicate(taper);
         const auto widthV=XMVectorReplicate(width);
-        for (;i+4<=middle;i+=4) {
-            const auto& p=data[i/4];
-            XMVECTOR angleV, error, square;
-            std::memcpy(&angleV,p.theta,sizeof angleV);
-            std::memcpy(&error,p.error,sizeof error);
-            std::memcpy(&square,p.d2,sizeof square);
-            const auto u=XMVectorDivide(angleV,halfV);
-            const auto slope=XMVectorMultiply(XMVectorMultiply(XMVectorMultiply(taperV,u),u),u);
-            auto term=XMVectorMultiply(XMVectorReplicate(.82f),u);
-            term=XMVectorMultiply(XMVectorMultiply(XMVectorMultiply(term,u),u),u);
-            const auto delta=XMVectorMultiply(widthV,XMVectorSubtract(g_XMOne,term));
-            const auto scale=XMVectorSqrt(XMVectorAdd(g_XMOne,XMVectorMultiply(slope,slope)));
-            const auto distances=XMVectorDivide(XMVectorSubtract(error,delta),scale);
+        auto bulk=[&](unsigned first,unsigned stop) {
+            for (unsigned j=first;j<stop;j+=4) {
+                const auto& p=data[j/4];
+                XMVECTOR angleV, error, square;
+                std::memcpy(&angleV,p.theta,sizeof angleV);
+                std::memcpy(&error,p.error,sizeof error);
+                std::memcpy(&square,p.d2,sizeof square);
+                const auto u=XMVectorDivide(angleV,halfV);
+                const auto slope=XMVectorMultiply(XMVectorMultiply(XMVectorMultiply(taperV,u),u),u);
+                auto term=XMVectorMultiply(XMVectorReplicate(.82f),u);
+                term=XMVectorMultiply(XMVectorMultiply(XMVectorMultiply(term,u),u),u);
+                const auto delta=XMVectorMultiply(widthV,XMVectorSubtract(g_XMOne,term));
+                const auto scale=XMVectorSqrt(XMVectorAdd(g_XMOne,XMVectorMultiply(slope,slope)));
+                const auto distances=XMVectorDivide(XMVectorSubtract(error,delta),scale);
 #if defined(_XM_SSE_INTRINSICS_) || defined(_XM_ARM_NEON_INTRINSICS_)
-            const auto inside=XMVectorAndInt(XMVectorGreaterOrEqual(square,XMVectorReplicate(lo)),
-                                             XMVectorLessOrEqual(square,XMVectorReplicate(hi)));
-            const auto d=XMVectorSelect(XMVectorReplicate(reach),distances,inside);
-            if (box.weight>=14) {
-                if (XMVector4GreaterOrEqual(d,XMVectorReplicate(reach))) continue;
-                if (XMVector4LessOrEqual(d,XMVectorReplicate(-reach))) {
-                    for (const auto offset:p.offset)
-                        cv.pixels[offset]=blendPixel(cv.pixels[offset],fill);
-                    continue;
-                }
-            }
-            const auto boundary=XMVectorAbs(d);
-            DWORD values[4]={cv.pixels[p.offset[0]],cv.pixels[p.offset[1]],
-                             cv.pixels[p.offset[2]],cv.pixels[p.offset[3]]};
-            strokes::Pixels dst;
-            std::memcpy(&dst,values,sizeof dst);
-            const auto layer=[&](Color color,float thresholdV,FXMVECTOR distance) {
-                const auto cover=XMVectorSaturate(XMVectorSubtract(XMVectorReplicate(thresholdV),distance));
-                dst=strokes::over(dst,strokes::pack(color,cover));
-            };
-            layer(q.glow,reach,boundary);
-            if(q.emphasize) layer(q.highlight,1.75f*q.outline+.5f,boundary);
-            if(q.contrast) layer(q.keyline,q.outline+.5f,boundary);
-            layer(q.fill,.5f,d);
-            std::memcpy(values,&dst,sizeof values);
-            for(unsigned k=0;k<4;++k) cv.pixels[p.offset[k]]=values[k];
+                const auto inside=XMVectorAndInt(XMVectorGreaterOrEqual(square,XMVectorReplicate(lo)),
+                                                 XMVectorLessOrEqual(square,XMVectorReplicate(hi)));
+                const auto d=XMVectorSelect(XMVectorReplicate(reach),distances,inside);
+                const auto boundary=XMVectorAbs(d);
+                DWORD values[4]={cv.pixels[p.offset[0]],cv.pixels[p.offset[1]],
+                                 cv.pixels[p.offset[2]],cv.pixels[p.offset[3]]};
+                strokes::Pixels dst;
+                std::memcpy(&dst,values,sizeof dst);
+                const auto layer=[&](Color color,float thresholdV,FXMVECTOR distance) {
+                    const auto cover=XMVectorSaturate(XMVectorSubtract(XMVectorReplicate(thresholdV),distance));
+                    dst=strokes::over(dst,strokes::pack(color,cover));
+                };
+                layer(q.glow,reach,boundary);
+                if(q.emphasize) layer(q.highlight,1.75f*q.outline+.5f,boundary);
+                if(q.contrast) layer(q.keyline,q.outline+.5f,boundary);
+                layer(q.fill,.5f,d);
+                std::memcpy(values,&dst,sizeof values);
+                for(unsigned k=0;k<4;++k) cv.pixels[p.offset[k]]=values[k];
 #else
-            float values[4];
-            std::memcpy(values,&distances,sizeof values);
-            for (unsigned k=0;k<4;++k)
-                if (p.d2[k]>=lo && p.d2[k]<=hi) shade(p.offset[k],values[k]);
+                float values[4];
+                std::memcpy(values,&distances,sizeof values);
+                for (unsigned k=0;k<4;++k)
+                    if (p.d2[k]>=lo && p.d2[k]<=hi) shade(p.offset[k],values[k]);
 #endif
+            }
+        };
+        if (sector->cut) {
+            // Taper decreases monotonically, and slope increases, from
+            // center toward the tip. Bound a whole angular interval by its
+            // endpoints. Only skip a stroke if the entire group is clear
+            // of its antialiasing ramp. Boundary groups use the exact path.
+            constexpr unsigned bins=ArcMap::radialBins;
+            const auto bin=[&](float distance) {
+                return unsigned(std::clamp(distance*(bins/cv.arcs.pad),0.f,float(bins)));
+            };
+            float high=width;
+            for (unsigned k=0;k<ArcMap::buckets && ends[k+1]<=middle;++k) {
+                const float u=(k+1)*sector->step/half;
+                const float low=width*(1.f-.82f*u*u*u*u);
+                const float slope=taper*u*u*u;
+                const float guard=reach*std::sqrt(1.f+slope*slope)+.01f;
+                const auto* offsets=sector->cut.get()+bins*k;
+                const unsigned solid=offsets[bin(low-guard)] & ~3u;
+                const unsigned mixed=(offsets[std::min(bins,1u+bin(high+guard))]+3u)&~3u;
+                // A block straddling buckets belongs to both bounds.
+                // Never skip those pixels or process the same one twice.
+                const unsigned end=ends[k+1]&~3u;
+                if (i<ends[k] && i<end) {bulk(i,i+4); i+=4;}
+                for (;i<solid;i+=4)
+                    for (const auto offset:data[i/4].offset)
+                        cv.pixels[offset]=blendPixel(cv.pixels[offset],fill);
+                bulk(i,std::min(end,mixed));
+                i=end;
+                high=low;
+            }
+        } else {
+            i=middle&~3u;
+            bulk(0,i);
         }
         for (;i<last;++i) {
             const auto& p=data[i/4];
