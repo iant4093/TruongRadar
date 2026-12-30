@@ -701,12 +701,9 @@ void processExit() {
           "closed source must end capture");
 }
 
-// This optional smoke check briefly examines live audio on the default output.
-// It generates no playback and never stores audio or prints device/app names.
-void smoke() {
-    const auto endpoints = devices();
-    appSnapshot(apps());
-    std::printf("Playback devices: %zu\n", endpoints.size());
+// No speaker, input, or default-device access is necessary for this check.
+// Only capture the silent test program and its own short-lived child.
+void processSmoke() {
     Capture capture;
     const auto expected = created(GetCurrentProcess());
     capture.start({}, GetCurrentProcessId(), expected);
@@ -723,6 +720,17 @@ void smoke() {
         capture.stop();
     }
     processExit();
+    std::puts("WASAPI process loopback passed: silence, rapid cancel and source exit.");
+}
+
+// This optional smoke check briefly examines live audio on the default output.
+// It generates no playback and never stores audio or prints device/app names.
+void smoke() {
+    processSmoke();
+    const auto endpoints = devices();
+    appSnapshot(apps());
+    std::printf("Playback devices: %zu\n", endpoints.size());
+    Capture capture;
     check(!endpoints.empty(), "active output needed for live test");
     capture.start(L"{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}", 0);
     Sleep(1750); // long enough for an automatic retry
@@ -747,6 +755,10 @@ void smoke() {
 int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--silent-child") {
         Sleep(1500);
+        return 0;
+    }
+    if (argc == 2 && std::wstring(argv[1]) == L"--process-only") {
+        processSmoke();
         return 0;
     }
     sampleFormats();

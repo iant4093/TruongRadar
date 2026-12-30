@@ -79,6 +79,18 @@ jobs:
           path: build/overlay-samples/*.png
           if-no-files-found: error
           retention-days: 14
+      - name: Exercise native Windows process loopback on a silent child
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 2
+        run: |
+          # Only the disposable hosted VM. Never change a developer's audio
+          # service, play sounds or capture a real desktop playback mix.
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          $service = Get-Service -Name Audiosrv
+          if ($service.StartType -eq 'Disabled') { Set-Service -Name Audiosrv -StartupType Manual }
+          if ($service.Status -ne 'Running') { Start-Service -Name Audiosrv }
+          & "./build/$env:TARGET_ARCH/audio_tests.exe" --process-only
+          if ($LASTEXITCODE) { throw 'Native process capture test failed' }
       - name: Compare the default and bitmap panel paths on the same runner
         if: github.event_name == 'workflow_dispatch' && inputs.benchmark
         run: |
