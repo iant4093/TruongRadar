@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #define wWinMain testEntryPoint
 #include "../src/main.cpp"
 #undef wWinMain
@@ -420,6 +421,85 @@ static void exercise(Controller& c) {
     c.smoke=true;
 }
 
+// Render the real, hidden control panel to a private bitmap. The generated
+// guide uses a fictional screen, no user profiles and no desktop pixels.
+static void snapshots(HINSTANCE instance) {
+    wchar_t folder[4096]{};
+    const auto length=GetEnvironmentVariableW(L"TRUONGRADAR_SNAPSHOT_DIR",folder,ARRAYSIZE(folder));
+    if (!length) return;
+    assert(length<ARRAYSIZE(folder));
+    constexpr int width=1224, height=812;
+    Controller c;
+    c.smoke=true;
+    c.icon=LoadIconW(instance,MAKEINTRESOURCEW(101));
+    assert(c.icon);
+    HWND h=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,WindowClass,L"TruongRadar",
+        WS_POPUP|WS_CLIPCHILDREN,0,0,width,height,nullptr,nullptr,instance,&c);
+    assert(h && !IsWindowVisible(h));
+    c.dpi=115;
+    c.clearFonts();
+    c.displays={{{0,0,1920,1080},L"",L"Main · 1920 × 1080",true}};
+    c.registered=true; // preview the default label without registering a key
+    const auto render=[&](const wchar_t* name) {
+        c.layout();
+        checkButtons(c);
+        BITMAPINFO info{};
+        auto& header=info.bmiHeader;
+        header.biSize=sizeof header; header.biPlanes=1;
+        header.biWidth=width; header.biHeight=-height;
+        header.biBitCount=24; header.biCompression=BI_RGB;
+        header.biSizeImage=width*height*3; // row aligned
+        void* pixels{};
+        HDC dc=CreateCompatibleDC(nullptr);
+        HBITMAP bmp=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
+        assert(dc && bmp && pixels);
+        auto previous=SelectObject(dc,bmp);
+        c.paint(dc);
+        for (const auto& [id,element]:c.elements) {
+            DRAWITEMSTRUCT item{};
+            item.CtlType=ODT_BUTTON; item.CtlID=id;
+            item.itemAction=ODA_DRAWENTIRE;
+            item.hwndItem=GetDlgItem(h,id); item.hDC=dc;
+            assert(GetClientRect(item.hwndItem,&item.rcItem));
+            const int saved=SaveDC(dc);
+            SetViewportOrgEx(dc,element.rect.left,element.rect.top,nullptr);
+            IntersectClipRect(dc,0,0,item.rcItem.right,item.rcItem.bottom);
+            c.drawButton(item);
+            RestoreDC(dc,saved);
+        }
+        GdiFlush();
+        BITMAPFILEHEADER file{};
+        file.bfType=0x4d42;
+        file.bfOffBits=sizeof file+sizeof header;
+        file.bfSize=file.bfOffBits+header.biSizeImage;
+        std::ofstream out(fs::path(folder)/name,std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&file),sizeof file);
+        out.write(reinterpret_cast<const char*>(&header),sizeof header);
+        out.write(static_cast<const char*>(pixels),header.biSizeImage);
+        out.close();
+        assert(out.good());
+        SelectObject(dc,previous); DeleteObject(bmp); DeleteDC(dc);
+    };
+    c.p().mode=4;
+    c.demo=3;
+    render(L"controls-radar.bmp");
+    c.page=1; c.p().view.style=1; c.p().view.color=swatches[1];
+    c.p().view.thickness=10;
+    render(L"controls-edges.bmp");
+    c.p().view.style=2; c.p().view.color=swatches[2]; c.p().view.radius=180;
+    c.p().coverage=1; c.demo=2; c.demoPause=4000;
+    render(L"controls-mini.bmp");
+    c.p()=Profile{}; c.page=2;
+    render(L"controls-source.bmp");
+    c.guide=true;
+    render(L"controls-guide.bmp");
+    c.guide=false; c.page=4;
+    render(L"controls-settings.bmp");
+    c.registered=false;
+    assert(!c.live && !c.previewOut && !c.playing && !IsWindowVisible(h));
+    DestroyWindow(h);
+}
+
 int wmain(int argc, wchar_t** argv) {
     // Keep assertions in the CI log even on hosts without a desktop.
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -448,6 +528,7 @@ int wmain(int argc, wchar_t** argv) {
         assert(h);
         exercise(c);
         DestroyWindow(h);
+        snapshots(wc.hInstance);
     }
     fs::remove(dir/L"settings.json"); fs::remove(dir/L"companion.bin"); fs::remove(dir);
     RoUninitialize();

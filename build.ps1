@@ -57,6 +57,7 @@ try {
         foreach ($testFile in $tests) {
             $exe = Join-Path $obj ($testFile.BaseName + '.exe')
             $extra = @()
+            if ($testFile.Name -eq 'controller_tests.cpp') { $extra = @("$obj\app.res") }
             if ($testFile.Name -eq 'spatial_tests.cpp' -and $OpenALTest) {
                 if ($Arch -ne 'x64') { throw 'The pinned OpenAL Soft SDK targets x64.' }
                 # This dependency is confined to its own test executable.
