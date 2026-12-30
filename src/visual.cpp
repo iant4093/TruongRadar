@@ -585,7 +585,7 @@ struct ArcMap {
         float theta[4], error[4], d2[4];
         int offset[4];
     };
-    struct Cap { float along, normal; };
+    struct Cap { float along, normal; int row; };
     static constexpr unsigned buckets=48, radialBins=32;
     struct Sector {
         std::unique_ptr<Block[]> blocks;
@@ -710,7 +710,7 @@ struct ArcMap {
             block.error[lane]=sample.error;
             block.d2[lane]=sample.d2;
             block.offset[lane]=sample.offset;
-            s.caps[index]={sample.along,sample.normal};
+            s.caps[index]={sample.along,sample.normal,sample.offset/w};
         }
         return &s;
     }
@@ -1036,8 +1036,9 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
     if (sector && pad<=cv.arcs.pad) {
         const float margin=std::asin((reach+.005f)/minD);
         const auto& ends=sector->end;
-        const unsigned middle=ends[std::min(ArcMap::buckets,unsigned(std::max(0.f,half-margin)/sector->step))];
-        const unsigned last=ends[std::min(ArcMap::buckets,1u+unsigned((half+margin)/sector->step))];
+        const unsigned firstTip=std::min(ArcMap::buckets,unsigned(std::max(0.f,half-margin)/sector->step));
+        const unsigned pastTip=std::min(ArcMap::buckets,1u+unsigned((half+margin)/sector->step));
+        const unsigned middle=ends[firstTip], last=ends[pastTip];
         const auto* const data=sector->blocks.get();
         const auto* mirror=sector->mirrors.get();
         unsigned i=0;
@@ -1103,7 +1104,7 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
                 return unsigned(std::clamp(distance*(bins/cv.arcs.pad),0.f,float(bins)));
             };
             float high=width;
-            for (unsigned k=0;k<ArcMap::buckets && ends[k+1]<=middle;++k) {
+            for (unsigned k=0;k<firstTip;++k) {
                 const float u=(k+1)*sector->step/half;
                 const float low=width*(1.f-.82f*u*u*u*u);
                 const float slope=taper*u*u*u;
@@ -1130,16 +1131,37 @@ void paintArc(OverlayCanvas& cv, const Layout& box, float angle, float half, con
             i=middle&~3u;
             bulk(0,i);
         }
-        for (;i<last;++i) {
-            const auto& p=data[i/4];
-            const unsigned k=i%4;
-            if (p.d2[k]<lo || p.d2[k]>hi) continue;
-            const int offset=p.offset[k], y=offset/cv.w, x=offset-y*cv.w;
-            if (x>=l && x<=r && y>=top && y<=bottom) {
+        const auto tip=[&](unsigned limit) {
+            for (;i<limit;++i) {
+                const auto& p=data[i/4];
+                const unsigned k=i%4;
+                if (p.d2[k]<lo || p.d2[k]>hi) continue;
                 const auto cap=sector->caps[i];
+                const int offset=p.offset[k], y=cap.row, x=offset-y*cv.w;
+                if (x<l || x>r || y<top || y>bottom) continue;
                 project(cap.along,cap.normal,p.theta[k],p.error[k],offset);
                 if (mirror) cv.pixels[mirror[i]]=cv.pixels[offset];
             }
+        };
+        if (!sector->cut) {
+            tip(last);
+            return;
+        }
+        // A partial SIMD group may precede the tip. Inside the taper,
+        // the first angle of a bucket gives its largest width. Past the
+        // endpoint, the transverse distance is below reach, so the radius
+        // differs from its projection by at most reach^2 / minD. Both
+        // parts have slope factor <= tipScale. Skip only radial bins
+        // entirely outside that bound, with slack for float rounding.
+        tip(middle);
+        constexpr unsigned bins=ArcMap::radialBins;
+        const float guard=reach*tipScale+reach*reach/minD+.025f;
+        for (unsigned k=firstTip;k<pastTip;++k) {
+            const float u=std::min(1.f,k*sector->step/half);
+            const float limit=width*(1.f-.82f*u*u*u*u)+guard;
+            const unsigned bin=std::min(bins,1u+unsigned(limit*(bins/cv.arcs.pad)));
+            tip(sector->cut[k*bins+bin]);
+            i=ends[k+1];
         }
         return;
     }
@@ -1242,6 +1264,50 @@ void paintRing(OverlayCanvas& cv, Point c, float r, const Cue& q) {
     }
 }
 
+// Map the fitted image's active rows back to the full-resolution source.
+// Each run stays inside a single destination row.
+struct CueRun { int start, input, count; };
+std::vector<CueRun> circleRuns(int side,const Layout& from,int step,bool events) {
+    std::vector<CueRun> activeRows;
+    activeRows.reserve(size_t(side)*3);
+    // Outside the halo and the arc/arrow bands the guides never
+    // change. Include both samples of every filtered pixel, offsets
+    // from edge clamping and fractional centers on odd-size screens.
+    const float r=from.radius/step, mid=(side-1)*.5f;
+    const float scale=std::max(1.f,from.scale);
+    const float width=.58f*from.weight;
+    const float pad=(width+8.f*scale)/step+2.f;
+    const float tips=events ? (width+22.f*scale)/step+2.f : pad;
+    for(int y=0;y<side;++y) {
+        const float dy=y-mid;
+        const auto extent=[&](float value) {
+            return value>std::abs(dy) ? std::sqrt(value*value-dy*dy) : 0.f;
+        };
+        const auto add=[&](float start,float end) {
+            int l=std::max(0,int(std::floor(mid+start)))&~7;
+            int h=std::min(side,(int(std::ceil(mid+end))+8)&~7);
+            if (h<=l) return;
+            const int index=y*side+l;
+            if (!activeRows.empty()) {
+                auto& prev=activeRows.back();
+                if (prev.start>=y*side && prev.start+prev.count>=index) {
+                    prev.count=std::max(prev.count,y*side+h-prev.start);
+                    return;
+                }
+            }
+            activeRows.push_back({index,step*(step*y*side+l),h-l});
+        };
+        const float a=extent(r+pad), b=extent(r-tips);
+        const float c=extent(r*.60f+pad), d=extent(r*.42f-pad);
+        if (a>0) {
+            add(-a,-b);
+            if (c>0) { add(-c,-d); add(d,c); }
+            add(b,a);
+        }
+    }
+    return activeRows;
+}
+
 // UpdateLayeredWindow copies an entire surface. A ring owns just its bounding
 // square. Edges use thin, non-overlapping strips and one small neutral region.
 struct Layer {
@@ -1256,12 +1322,14 @@ struct Layer {
     POINT position{};
     unsigned long long identity{};
     ArcMap arcs;
+    int lastExtent{};
 
     void release() {
         placed=false;
         identity=0;
         if (cueImage.pixels==bits) cueImage.pixels=nullptr;
         arcs = {};
+        lastExtent=0;
         if (previous) SelectObject(dc, previous);
         if (bitmap) DeleteObject(bitmap);
         if (dc) DeleteDC(dc);
@@ -1306,7 +1374,22 @@ struct Layer {
                  unsigned sectors) {
         if (!resize({region.right - region.left, region.bottom - region.top})) return false;
         if (cueImage.pixels==bits) cueImage.pixels=nullptr;
-        std::fill_n(bits, static_cast<size_t>(size.cx) * size.cy, 0u);
+        // Horizontal strips on wide screens have two long, empty gaps.
+        // Include the maximum bar length, inset, glow and chevron arms.
+        const int extent=o.style==1 && sectors!=(1u<<8) && size.cx==box.w ?
+            int(std::ceil(.211f*std::min(box.w,box.h)+box.inset+
+                          .58f*box.weight+20.f*std::max(1.f,box.scale)+2.f)) : 0;
+        if (extent && lastExtent==extent && 4*extent<size.cx) {
+            for (int y=0;y<size.cy;++y) {
+                auto* row=bits+y*size.cx;
+                std::fill_n(row,extent,0u);
+                std::fill_n(row+size.cx/2-extent,2*extent+1,0u);
+                std::fill_n(row+size.cx-extent,extent,0u);
+            }
+        } else {
+            std::fill_n(bits, static_cast<size_t>(size.cx) * size.cy, 0u);
+        }
+        lastExtent=extent;
         OverlayCanvas cv{bits, static_cast<int>(size.cx), static_cast<int>(size.cy),
                          {static_cast<float>(region.left), static_cast<float>(region.top)},
                          arcs,o.emphasis!=0,frame.channels==2,true};
@@ -1321,11 +1404,11 @@ struct Layer {
     bool submit(POINT dest) {
         POINT source{};
         BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        // A pixel-only submission does not need a window move or resize.
-        // Any external position change clears placed in WM_WINDOWPOSCHANGED.
+        // Windows can report success yet leave stale pixels if the DIB
+        // size is omitted. Only the position is optional between moves.
         const bool stationary=placed && position.x==dest.x && position.y==dest.y;
         placed=false;
-        if (!UpdateLayeredWindow(hwnd, nullptr, stationary?nullptr:&dest, stationary?nullptr:&size,
+        if (!UpdateLayeredWindow(hwnd, nullptr, stationary?nullptr:&dest, &size,
                                  dc, &source, 0, &blend, ULW_ALPHA))
             return false;
         if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1431,68 +1514,33 @@ bool sameOptions(const Options& a, const Options& b) {
 // keeps its configured resolution. Large circles are filtered at 2x in
 // both axes. Edge bars are drawn at panel DPI to keep the arrows legible.
 struct Tile {
-    Layer guides;
-    ArcMap arcs;
-    std::unique_ptr<DWORD[]> pixels;
+    Layer guides, bitmap;
     BITMAPINFO info{};
     unsigned long long generation{};
     Layout box{};
     Options options{};
     float dpiScale{};
-    struct Span { int start, input, count; };
-    std::vector<Span> activeRows;
-    ~Tile() { guides.release(); }
+    float sourceScale{},sourceWeight{};
+    bool filtered{};
+    bool events{};
+    std::vector<CueRun> activeRows;
+    ~Tile() { bitmap.release(); guides.release(); }
 
     bool init(int side,Layout layout,const Options& opts,const Layout& from,bool reduce) {
         options=opts;
         box=layout;
+        filtered=reduce;
+        sourceScale=from.scale;
+        sourceWeight=from.weight;
         auto& h=info.bmiHeader;
         h.biSize=sizeof(h);
         h.biWidth=side; h.biHeight=-side;
         h.biPlanes=1; h.biBitCount=32; h.biCompression=BI_RGB;
-        pixels.reset(new(std::nothrow) DWORD[size_t(side)*side]);
-        if (!pixels || !guides.resize({side,side})) return false;
+        if (!bitmap.resize({side,side}) || !guides.resize({side,side})) return false;
         if (!drawDC(guides.dc,{0,0,side,side},box,{},opts,View::Preview)) return false;
         GdiFlush();
-        std::copy_n(guides.bits,size_t(side)*side,pixels.get());
-        if (opts.style!=1) {
-            // Outside the halo and the arc/arrow bands the guides never
-            // change. Include both samples of every filtered pixel, offsets
-            // from edge clamping and fractional centers on odd-size screens.
-            const int step=reduce ? 2 : 1;
-            const float r=box.radius, mid=(side-1)*.5f;
-            const float scale=std::max(1.f,from.scale);
-            const float width=.58f*from.weight;
-            const float pad=(width+8.f*scale)/step+2.f;
-            const float tips=(width+22.f*scale)/step+2.f;
-            for(int y=0;y<side;++y) {
-                const float dy=y-mid;
-                const auto extent=[&](float value) {
-                    return value>std::abs(dy) ? std::sqrt(value*value-dy*dy) : 0.f;
-                };
-                const auto add=[&](float start,float end) {
-                    int l=std::max(0,int(std::floor(mid+start)))&~7;
-                    int h=std::min(side,(int(std::ceil(mid+end))+8)&~7);
-                    if (h<=l) return;
-                    const int index=y*side+l;
-                    if (!activeRows.empty()) {
-                        auto& prev=activeRows.back();
-                        if (prev.start>=y*side && prev.start+prev.count>=index) {
-                            prev.count=std::max(prev.count,y*side+h-prev.start);
-                            return;
-                        }
-                    }
-                    activeRows.push_back({index,step*(step*y*side+l),h-l});
-                };
-                const float a=extent(r+pad), b=extent(r-tips);
-                const float c=extent(r*.60f+pad), d=extent(r*.42f-pad);
-                if (a>0) {
-                    add(-a,-b);
-                    if (c>0) { add(-c,-d); add(d,c); }
-                    add(b,a);
-                }
-            }
-        }
+        std::copy_n(guides.bits,size_t(side)*side,bitmap.bits);
+        if (opts.style!=1) activeRows=circleRuns(side,from,reduce ? 2 : 1,events);
         return true;
     }
 
@@ -1501,19 +1549,19 @@ struct Tile {
         const auto side=guides.size.cx;
         const int n=side*side;
         if (options.style==1) {
-            std::copy_n(guides.bits,n,pixels.get());
-            OverlayCanvas cv{pixels.get(),side,side,{},arcs,options.emphasis!=0,frame.channels==2};
+            std::copy_n(guides.bits,n,bitmap.bits);
+            OverlayCanvas cv{bitmap.bits,side,side,{},bitmap.arcs,options.emphasis!=0,frame.channels==2};
             paintCues(cv,box,frame,options);
         } else if (reduce) {
             for (const auto row:activeRows)
-                halfOver(pixels.get()+row.start,guides.bits+row.start,
+                halfOver(bitmap.bits+row.start,guides.bits+row.start,
                          source.bits+row.input,row.count*2,2*side);
         } else {
             CueImage stamp{};
             stamp.pixels=source.bits;
             stamp.width=n; stamp.height=1;
             for (const auto row:activeRows) {
-                stamp.composite(pixels.get()+row.start,guides.bits+row.start,row.start,0,row.count);
+                stamp.composite(bitmap.bits+row.start,guides.bits+row.start,row.start,0,row.count);
             }
         }
         generation=tick;
@@ -1523,13 +1571,17 @@ struct Tile {
 
 struct Projection {
     std::shared_ptr<Tile> image;
+    HWND child{};
     int x{},y{};
     unsigned long long tick{};
-    bool blocked{};
-    void reset() { *this={}; }
+    bool blocked{}, useBlit{};
+    void reset() {
+        if (child) DestroyWindow(child);
+        *this={};
+    }
     bool draw(HDC dc) {
         const int size=image->guides.size.cx;
-        if (SetDIBitsToDevice(dc,x,y,size,size,0,0,0,size,image->pixels.get(),
+        if (SetDIBitsToDevice(dc,x,y,size,size,0,0,0,size,image->bitmap.bits,
                               &image->info,DIB_RGB_COLORS)) return true;
         // A completely clipped destination can report zero scan lines.
         // Retry the latest frame on uncover, including a held direction.
@@ -1546,6 +1598,27 @@ struct Projection {
         image=next;
         tick=image->generation;
         x=left; y=top;
+        // Submit the same DIB directly to the two clients. Disabled
+        // children leave all input with the panel. Always give Windows
+        // the exact bitmap size. Move the child only when needed.
+        if (!useBlit) {
+            if (!child)
+                child=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_LAYERED,L"STATIC",nullptr,
+                    WS_CHILD|WS_DISABLED,x,y,side,side,window,nullptr,GetModuleHandleW(nullptr),nullptr);
+            POINT dest{x,y}, origin{};
+            if (child && UpdateLayeredWindow(child,nullptr,repaint?&dest:nullptr,&image->bitmap.size,
+                                             image->bitmap.dc,&origin,0,nullptr,ULW_OPAQUE)) {
+                if (repaint) {
+                    ShowWindow(child,SW_SHOWNOACTIVATE);
+                    InvalidateRect(window,nullptr,FALSE);
+                }
+                return true;
+            }
+            if (child) DestroyWindow(child);
+            child=nullptr;
+            useBlit=true;
+            repaint=true;
+        }
         if (repaint) {
             InvalidateRect(window,nullptr,FALSE);
             return true;
@@ -1583,7 +1656,8 @@ struct PanelImage {
 
         const auto fits=[&](const std::shared_ptr<Tile>& t) {
             return t && t->guides.size.cx==side && sameOptions(t->options,o) &&
-                   t->dpiScale==to.scale && (edge || t->box.radius==radius);
+                   t->dpiScale==to.scale && (edge || (t->box.radius==radius && t->events==frame.events &&
+                   t->filtered==reduce && t->sourceScale==from.scale && t->sourceWeight==from.weight));
         };
         if (!fits(image) && fits(other)) image.swap(other);
         if (!fits(image)) {
@@ -1595,6 +1669,7 @@ struct PanelImage {
             try {
                 auto next=std::make_shared<Tile>();
                 next->dpiScale=to.scale;
+                next->events=frame.events;
                 if (!next->init(side,tile,o,from,reduce)) return false;
                 other=std::move(image);
                 image=std::move(next);
@@ -1711,7 +1786,7 @@ struct Visual::Impl {
         case WM_PRINT:
             // Printing the parent already includes the complete bitmap.
             // Do not let the internal STATIC paint over that copy.
-            if (self->panel.hwnd) lp&=~LPARAM(PRF_CHILDREN);
+            if (self->panel.hwnd || self->live.child) lp&=~LPARAM(PRF_CHILDREN);
             break;
         case WM_PRINTCLIENT:
             // A caller-supplied DC cannot be the window's swap chain.
@@ -1805,7 +1880,7 @@ struct Visual::Impl {
                 GetModuleHandleW(nullptr),nullptr);
         }
         POINT source{};
-        if (!panel.hwnd || !UpdateLayeredWindow(panel.hwnd,nullptr,nullptr,nullptr,
+        if (!panel.hwnd || !UpdateLayeredWindow(panel.hwnd,nullptr,nullptr,&panel.size,
                                                 panel.dc,&source,0,nullptr,ULW_OPAQUE)) {
             if (panel.hwnd) DestroyWindow(panel.hwnd);
             panel.hwnd=nullptr;

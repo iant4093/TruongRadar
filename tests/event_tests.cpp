@@ -384,7 +384,9 @@ void staggeredAttacks() {
     for (unsigned first : {0u,1u})
     for (unsigned frequency : {500u,2000u,8000u})
     for (unsigned delay : {1u,41u,128u,192u,280u,320u})
-    for (bool center : {false,true})
+    // Close pans (up to 2.86 dB either way) must stay ambiguous after
+    // the attack as well as at onset. Keep clear pans as positive controls.
+    for (float ratio : {0.f,.3f,.72f,.8f,1.f,1.25f,1.38f})
     for (float gain : {.025f,.07f}) {
         Scene scene;
         scene.profile.trail=0;
@@ -392,10 +394,10 @@ void staggeredAttacks() {
             if (t<hop) data[first]=.4f*tone(t,frequency);
             if (t>=hop+delay && t<2*hop+delay) {
                 data[1-first]=gain*tone(t,frequency);
-                if (center) data[first]=data[1-first];
+                data[first]=ratio*data[1-first];
             }
         };
-        const unsigned next=center?0u:(first?left:right);
+        const unsigned next=ratio<.5f?(first?left:right):0u;
         // Split the second hop at a packet boundary unrelated to either
         // sound. The analyzer may need the next hop for a late onset.
         check(directions(scene.draw(hop,input))==(first?right:left),"first staggered hit");
@@ -404,8 +406,8 @@ void staggeredAttacks() {
         const unsigned b=directions(scene.draw(hop,input));
         const unsigned c=directions(scene.draw(hop,input));
         if ((a|b)!=next || (c&~next))
-            std::fprintf(stderr,"Staggered first %u Hz %u delay %u center %d gain %g saw %u %u %u\n",
-                         first,frequency,delay,int(center),gain,a,b,c);
+            std::fprintf(stderr,"Staggered first %u Hz %u delay %u ratio %g gain %g saw %u %u %u\n",
+                         first,frequency,delay,ratio,gain,a,b,c);
         check((a|b)==next && !(c&~next),"delayed onset and release respect direction");
         ++checked;
     }
@@ -440,6 +442,47 @@ void overlappingSurroundBands() {
         ++checked;
     }
     std::printf("Overlapping 7.1 attacks: %u adjacent, diagonal and side checks.\n",checked);
+}
+
+void staggeredSurroundAttacks() {
+    // A loud impact is panned across two speakers. A quieter hit starts
+    // elsewhere during its second hop and shares its frequency content.
+    // The older pan must still reject its own weak copies.
+    constexpr unsigned sector[]{0,2,1,8,6,4,7,3};
+    struct Mix { unsigned lead,pan,opposite,nearby; };
+    constexpr Mix mixes[]{{0,2,5,4},{1,2,4,5},{4,6,1,5},{5,7,0,4},{6,0,7,4},{7,1,6,5}};
+    unsigned hits=0, controls=0;
+    for (unsigned n : {6u,8u})
+    for (const auto mix : mixes) {
+        if (n==6 && (mix.lead>=6 || mix.pan>=6)) continue;
+        for (unsigned delay : {0u,41u,192u,320u})
+        for (unsigned frequency : {500u,2000u,8000u})
+        for (bool concurrent : {false,true})
+        for (bool across : {false,true}) {
+            Scene scene(n,n==6 ? 0x3f : 0x63f,1);
+            scene.profile.trail=0;
+            const unsigned second=across ? mix.opposite : mix.nearby;
+            const auto input=[=](unsigned t,float* data) {
+                const auto wave=tone(t,frequency);
+                data[mix.lead]=.4f*wave;
+                data[mix.pan]=.18f*wave;
+                if (concurrent || t>=hop+delay) data[second]=.055f*wave;
+            };
+            const auto lead=1u<<sector[mix.lead];
+            check(directions(scene.draw(hop,input))==lead,"first surround pan has a single bearing");
+            scene.packet(123,input);
+            const auto seen=directions(scene.draw(hop-123,input));
+            const bool distinct=across && !concurrent;
+            const auto expected=lead|(distinct ? 1u<<sector[second] : 0u);
+            if (seen!=expected)
+                std::fprintf(stderr,"Surround %u channels lead %u second %u delay %u %u Hz expected %x saw %x\n",
+                             n,mix.lead,second,delay,frequency,expected,seen);
+            check(seen==expected,"isolated late speaker survives the existing pan in its first hop");
+            if (distinct) ++hits;
+            else ++controls;
+        }
+    }
+    std::printf("Staggered surround attacks: %u separate hits and %u pan controls.\n",hits,controls);
 }
 
 void briefDipAndPacketGap() {
@@ -714,6 +757,7 @@ int wmain() {
     consecutiveAttacks();
     staggeredAttacks();
     overlappingSurroundBands();
+    staggeredSurroundAttacks();
     briefDipAndPacketGap();
     detectionBeforeAggregation();
     oneShot();

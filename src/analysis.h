@@ -366,7 +366,7 @@ class Analyzer {
         std::array<std::array<float,3>,9> bands{};
         const bool stereo=channels==2 && positions[0]==7 && positions[1]==3;
         std::array<float,2> powerLR{}, residualLR{};
-        unsigned fading=0;
+        unsigned fading=0, rising=0, steady=0;
         std::array<unsigned,8> freshBands{};
         float incoming=0;
         constexpr float minimum = 1.e-6f; // -60 dBFS, before the profile's floor
@@ -427,8 +427,11 @@ class Analyzer {
                     // A short impact remains in two overlapping windows.
                     // Only reconsider it when another speaker has a new
                     // onset and their powers moved opposite ways by 12 dB.
-                    if (c.sums[3]>=16.f*c.previous[3])
+                    if (c.sums[3]>=16.f*c.previous[3]) {
                         incoming=std::max(incoming,std::min(onset,scale*c.sums[3]));
+                        rising|=1u<<index;
+                    } else if (c.sums[3]>=.5f*c.previous[3] && c.previous[3]>=.5f*c.sums[3])
+                        steady|=1u<<index;
                     if (c.previous[3]>=16.f*c.sums[3] && onset>2.f*scale*c.sums[3]) {
                         fading|=1u<<i;
                         // A full-band drop can coexist with a new sound on
@@ -490,11 +493,13 @@ class Analyzer {
             // the attack is clearly below the old sound, and the increase
             // alone beats the other channel's entire power by at least 6 dB.
             const bool rose[]{change[7]>=eventFloor,change[3]>=eventFloor};
-            // When a centered hit straddles two hops, the entire 16 ms
-            // comparison and the latest hop agree within 1 dB. One ear
-            // can still be masked by its older, much louder reference.
+            // A centered or near-centered hit can straddle two hops.
+            // If neither the full window nor the latest hop has the
+            // 3 dB lead needed even to hold a side, don't treat the
+            // quieter last fragment as its entire competing sound.
             const auto balanced=[](float a,float b) {
-                return std::min(a,b)>=.8f*std::max(a,b);
+                constexpr float within3dB=.50118723f;
+                return std::min(a,b)>=within3dB*std::max(a,b);
             };
             const bool sharedTail=balanced(powerLR[0],powerLR[1]) &&
                 balanced(history[0].previous[3],history[1].previous[3]);
@@ -583,6 +588,16 @@ class Analyzer {
             const float margin=spread ? 2.f/72.f : 3.f/72.f;
             if (neighbors || spread) for (size_t i=0;i<8;++i) {
                 if (!result.level[i] || result.level[i]>=highest-margin) continue;
+                // A new hit across the room may share the older sound's
+                // frequency band. Require a 12 dB rise on this speaker,
+                // and every other active speaker to be steady within 3 dB
+                // and at least three sectors (135 degrees) away. This
+                // excludes adjacent and simultaneous panning copies.
+                if (spread && (rising & (1u<<i))) {
+                    const unsigned others=active & ~(1u<<i);
+                    const unsigned opposite=std::rotl(uint8_t{0x38},int(i));
+                    if (!(others & ~(steady & opposite))) continue;
+                }
                 bool distinct=false;
                 for (size_t b=0;b<3;++b) {
                     const auto power=bands[i][b];

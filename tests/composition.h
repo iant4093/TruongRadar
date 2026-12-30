@@ -59,6 +59,59 @@ inline COLORREF sample(HWND pane, POINT point) {
     return color;
 }
 
+inline bool matches(COLORREF color, bool lit) {
+    const int g=GetGValue(color), b=GetBValue(color);
+    return lit ? g>145 && b>130 && g>GetRValue(color)+30 : g<125 && b<125;
+}
+
+// A click-through overlay does not own the window hit at a cue. Put
+// two tiny black test clients behind the cue centers and only sample
+// while that exact client is under the point. No game or user window.
+struct Targets {
+    HWND left{},right{};
+    ~Targets() {
+        if (left) DestroyWindow(left);
+        if (right) DestroyWindow(right);
+    }
+    void init(int style) {
+        const int w=GetSystemMetrics(SM_CXSCREEN), h=GetSystemMetrics(SM_CYSCREEN);
+        if (w<1600 || h<1000) return;
+        const int x=style==2 ? w-189 : w/2, y=style==2 ? 189 : h/2;
+        const int radius=style==2 ? 141 : style==1 ? w/2-23 : 300;
+        WNDCLASSW wc{};
+        wc.lpfnWndProc=DefWindowProcW;
+        wc.hInstance=GetModuleHandleW(nullptr);
+        wc.hbrBackground=static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+        wc.lpszClassName=L"TruongRadar.OverlayTest";
+        check(RegisterClassW(&wc)!=0,"register cue target");
+        const auto target=[&](int center) {
+            return CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,nullptr,
+                WS_POPUP|WS_VISIBLE,center-4,y-4,9,9,nullptr,nullptr,wc.hInstance,nullptr);
+        };
+        left=target(x-radius);
+        right=target(x+radius);
+        check(left && right,"overlay test targets");
+    }
+    bool verify(int side) {
+        if (!left) return false;
+        bool available=false;
+        char reason[128]="test targets unavailable";
+        for (int i=0;i<10;++i) {
+            pump();
+            if (FAILED(DwmFlush())) break;
+            const auto a=sample(left,{4,4}), b=sample(right,{4,4});
+            if (a!=CLR_INVALID && b!=CLR_INVALID) {
+                available=true;
+                if (matches(a,side==7) && matches(b,side==3)) return true;
+                sprintf_s(reason,"overlay expected %d, left %06lx right %06lx",side,a,b);
+            }
+            Sleep(16);
+        }
+        check(!available,reason);
+        return false;
+    }
+};
+
 inline bool pixels(HWND pane, int side, bool attached, int style, bool caption, bool visible) {
     RECT client{};
     check(GetClientRect(pane,&client)!=FALSE,"preview bounds");
@@ -72,10 +125,6 @@ inline bool pixels(HWND pane, int side, bool attached, int style, bool caption, 
         radius=141;
         if (!caption) { x=client.right-189; y=189; }
     }
-    const auto matches=[](COLORREF color, bool lit) {
-        const int g=GetGValue(color), b=GetBValue(color);
-        return lit ? g>145 && b>130 && g>GetRValue(color)+30 : g<125 && b<125;
-    };
     // A service desktop can still check what the panel paints. Also
     // verify the actual screen points separately wherever readable.
     const auto dc=GetDC(pane);
@@ -122,6 +171,8 @@ inline unsigned verify(radar::Visual& overlay, radar::Visual& window,
         return 0;
     }
     bool visible=live && readable(preview.handle()) && readable(window.handle());
+    Targets targets;
+    if (visible) targets.init(opts.style);
     radar::Frame f;
     f.running=true;
     f.status=L"Live";
@@ -145,8 +196,21 @@ inline unsigned verify(radar::Visual& overlay, radar::Visual& window,
         if (live) visible=pixels(preview.handle(),side,attached,opts.style,false,visible);
         if (companion && attached)
             visible=pixels(window.handle(),side,true,opts.style,true,visible);
+        if (visible) visible=targets.verify(attached ? side : -1);
     };
     show(3,true);
+    show(7,true);
+    show(-1,true);
+    show(3,true);
+    // Force the smaller client to lose its layer, then require the same
+    // direction change and blank frame through the ordinary window DC.
+    const auto child=GetWindow(preview.handle(),GW_CHILD);
+    if (live && child) {
+        check(SetLayeredWindowAttributes(child,0,255,LWA_ALPHA)!=FALSE,"force upload failure");
+        show(7,true);
+        check(!GetWindow(preview.handle(),GW_CHILD),"retire failed tile");
+        show(-1,true);
+    }
     show(7,true);
     overlay.hide();
     show(7,false); // Unchanged audio must still detach a retired source.

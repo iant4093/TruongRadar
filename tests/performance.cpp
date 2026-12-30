@@ -181,6 +181,17 @@ void run(bool paced,int hz,int seconds,int style,int dest,int mode,int channels,
             ReleaseDC(h,dc);
             require(GetClientRect(h,&client) && !IsRectEmpty(&client));
             require(clip==SIMPLEREGION && EqualRect(&visible,&client));
+            if (view->composed()) {
+                const auto child=GetWindow(h,GW_CHILD);
+                RECT layer{};
+                MapWindowPoints(h,nullptr,reinterpret_cast<POINT*>(&client),2);
+                require(IsWindowVisible(child) && !IsWindowEnabled(child) && GetWindowRect(child,&layer));
+                const int side=style==1 ? 350 : style==2 ? 340 : 337;
+                require(layer.left>=client.left && layer.right<=client.right &&
+                        layer.top>=client.top && layer.bottom<=client.bottom &&
+                        layer.right-layer.left==layer.bottom-layer.top);
+                if (large && GetDpiForWindow(h)==96) require(std::abs(layer.right-layer.left-side)<=1);
+            }
             if (view->usesBitmapPanel()) {
                 const auto child=GetWindow(h,GW_CHILD);
                 RECT layer{};

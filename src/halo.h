@@ -54,6 +54,12 @@ void draw(const Surface& cv, Point c, float radius, const Cue& q) noexcept {
     const int mid = int(std::ceil(cx));
     const int flip = int(2.f * cx);
     const bool reflectX = flip == 2.f * cx;
+    // In a centered transparent square the upper octant has the same
+    // background, coverage and rounding as the one across the diagonal.
+    // Limit reuse to half-integer centers with exactly representable
+    // squared distances. Keep solid runs contiguous in both octants.
+    const bool diagonal = isolated && cv.w == cv.h && cv.w <= 2048 && !(cv.w & 1) &&
+        reflectY && first + last == cv.w - 1 && reflectX && flip == cv.w - 1;
     for (int y = first; y <= stop; ++y) {
         const float dy = cy - y;
         const float farX = std::sqrt(std::max(0.f, maxD * maxD - dy * dy));
@@ -67,6 +73,21 @@ void draw(const Surface& cv, Point c, float radius, const Cue& q) noexcept {
                 const float dx = cx - x;
                 const float d = std::abs(std::sqrt(dx * dx + dy * dy) - radius);
                 if (fill - d >= 1.f) return false;
+                if (isolated && mirror && other) {
+                    // Only one layer can have fractional coverage. Reuse
+                    // the fully rounded result underneath that layer.
+                    DWORD value;
+                    if (diagonal && flip - x < y)
+                        value = cv.pixels[(flip - x) * cv.w + y];
+                    else if (d < fill)
+                        value = blendPixel(lined, cv.pack(q.fill, fill - d));
+                    else if (d < key)
+                        value = key - d >= 1.f ? lined : blendPixel(lit, cv.pack(q.keyline, key - d));
+                    else
+                        value = glow - d >= 1.f ? lit : glow > d ? cv.pack(q.glow, glow - d) : 0;
+                    row[x] = row[flip - x] = other[x] = other[flip - x] = value;
+                    return true;
+                }
                 const auto ink = [&](float reach, const auto& color, DWORD full) {
                     const float a = reach - d;
                     return a >= 1.f ? full : a > 0.f ? cv.pack(color, a) : DWORD{0};

@@ -88,15 +88,15 @@ try {
         if ($TestUpgrade) {
             # This known release supports /UNREGISTERED. Never run an
             # arbitrary historical installer on the developer's account.
-            $previous = Join-Path $sandbox 'TruongRadar-1.0.2.exe'
-            $url = 'https://github.com/iant4093/TruongRadar/releases/download/v1.0.2/TruongRadar-Windows-Setup.exe'
+            $previous = Join-Path $sandbox 'TruongRadar-1.0.3.exe'
+            $url = 'https://github.com/iant4093/TruongRadar/releases/download/v1.0.3/TruongRadar-Windows-Setup.exe'
             Invoke-WebRequest -Uri $url -OutFile $previous -MaximumRetryCount 2
-            if ((Get-FileHash -LiteralPath $previous).Hash -ne 'c0241a021bd3253700203cf9b26f1956ad5a2ffc9ae9e6b5106c8a328aed0141') {
+            if ((Get-FileHash -LiteralPath $previous).Hash -ne '8b3176438d4b45fbacc1148ae0ef62464463b07ea22066e6137b054b6e69754b') {
                 throw 'Previous installer SHA-256 mismatch.'
             }
             Invoke-SetupProcess $previous $options
             $old = Get-Item -LiteralPath (Join-Path $install 'TruongRadar.exe')
-            if ($old.VersionInfo.ProductVersion -cne '1.0.2') { throw 'Unexpected starting version.' }
+            if ($old.VersionInfo.ProductVersion -cne '1.0.3') { throw 'Unexpected starting version.' }
             Set-Content -LiteralPath $personalFile -Value 'Preserve this file'
         }
         Invoke-SetupProcess $setup $options
@@ -119,7 +119,7 @@ try {
             @(Get-ChildItem -LiteralPath $install -Force).Count -ne 1) {
             throw 'Expected only the user-owned file after uninstall.'
         }
-        Write-Host 'Verified in-place upgrade from 1.0.2 and preservation of user files.'
+        Write-Host 'Verified in-place upgrade from 1.0.3 and preservation of user files.'
     } elseif (Test-Path -LiteralPath $install) { throw 'Uninstall left files behind.' }
     Write-Host 'Verified checksums, ZIP startup, isolated install, startup, repair and removal.'
 } finally {
